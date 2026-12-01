@@ -718,7 +718,8 @@ usually before the meeting ends. See the next section.
 ## Your to-dos with AI
 
 When a meeting ends, each of **your** to-dos (not the other participants') says what an AI can do of
-it, in the same wrap-up call as the notes:
+it. Claude writes these plans in a second request, once the notes are written, so they never put the notes
+or the follow-up email at risk: if that request fails, the to-dos just have no plan (the log says why).
 
 | Group | Means | What you get |
 |---|---|---|
@@ -733,7 +734,8 @@ meeting didn't give something. Nothing runs and nothing is paid for until you us
 on a to-do the live pass already delegated, see below). A to-do sent to your tools carries its plan in
 its description, so the prompt is in your Twenty, HubSpot or Reminders task too.
 
-It adds 250 to 400 output tokens per to-do to the wrap-up: one or two cents for a meeting with five.
+It adds 250 to 400 output tokens per to-do, and the second request reads the transcript again (from
+Claude's prompt cache when it is still there): a few cents for an hour-long meeting with five to-dos.
 `brain.todo_prompts = false` turns it off.
 
 ## Agents that do the work mid-meeting

@@ -1,5 +1,6 @@
 """End-of-meeting consolidation: one stronger-model pass over the whole meeting
-that fixes/merges the live items and writes the notes."""
+that fixes/merges the live items and writes the notes, then (``brain.todo_prompts``) a second, separate
+pass that plans the user's to-dos with AI, so that a failure there never costs the notes."""
 
 from __future__ import annotations
 
@@ -12,10 +13,10 @@ from ..config import Config
 from ..models import AiPlan, Classification, FollowUpEmail, Item, ItemKind, ItemStatus, Meeting, Recap, fmt_ts, utcnow
 from ..models import _name_key as name_key
 from ..transcribe.echo import words
-from .llm import LLM, LLMError, text_block
+from .llm import LLM, Block, LLMError, text_block
 from .people import finalize, name_voice, other_side, speaker_label, voice_labels
 from .prompts import SUMMARY_SYSTEM, business_context, meeting_context, render_items, render_screen, render_segment
-from .schema import WireSummary, WireTodoPlan, wire_new_to_item, wire_to_classification, wire_update_to_update
+from .schema import WireSummary, WireTodoPlan, WireTodoPlans, wire_new_to_item, wire_to_classification, wire_update_to_update
 from .templates import GENERAL, choose, fields_for, prompt_block
 from .tracker import ExtractionResult, ItemTracker
 
@@ -63,7 +64,6 @@ async def summarize(
                     meeting_context(meeting, cfg.user_name, today, cfg.brain.attendees, cfg.brain.language)
                     + named
                     + (f"\n{business}" if (business := business_context(cfg.brain.business)) else "")
-                    + ("" if cfg.brain.todo_prompts else "\nTo-do plans: not wanted (todo_plans is []).")
                     + f"\n\n{prompt_block(template, templates, cfg.brain)}"
                     + f"\n\nItems captured live:\n{render_items([i for i in meeting.items.values() if not i.dismissed])}"
                 ),
@@ -73,7 +73,7 @@ async def summarize(
                 system=SUMMARY_SYSTEM,
                 content=content,
                 schema=WireSummary,
-                max_tokens=12000,  # notes, the summary to send and a prompt per to-do of yours
+                max_tokens=12000,  # the notes, the follow-up email and the summary to send
                 effort=cfg.brain.summary_effort,
             )
             tracker.apply(
@@ -121,16 +121,62 @@ async def summarize(
             actions = [i.id for i in meeting.items_of(ItemKind.ACTION)]
             meeting.classification = keep_yours(meeting.classification,
                                                 wire_to_classification(wire.classification, actions))
-            if cfg.brain.todo_prompts:
-                apply_plans(meeting, wire.todo_plans, cfg.user_name)
         except LLMError as exc:
             log.warning("summary failed (%s); writing basic notes", exc)
+        else:
+            if cfg.brain.todo_prompts:
+                await plan_todos(cfg, meeting, llm, content[0], today)
     if not meeting.language:  # no model summary (offline, over budget, failed): still French notes for a French meeting
         meeting.language = detect_language(" ".join(s.text for s in meeting.segments))
     return rerender(meeting, cfg.user_name)
 
 
 MAX_PROMPT_CHARS = 4000
+PLAN_TOKENS_PER_TODO = 1200  # a prompt of up to MAX_PROMPT_CHARS, its "you do" line and the JSON around them
+
+
+def open_todos(meeting: Meeting, user_name: str) -> list[Item]:
+    """The to-dos a plan is for: open, not dismissed, and the user's (see :func:`is_yours`)."""
+    return [i for i in meeting.items_of(ItemKind.ACTION)
+            if not i.dismissed and i.status == ItemStatus.OPEN and is_yours(i, user_name)]
+
+
+def render_todos(todos: list[Item]) -> str:
+    lines = []
+    for i in todos:
+        extra = [f"owner: {i.owner}" if i.owner else "", f"due: {i.due_text}" if i.due_text else "",
+                 " ".join(i.detail.split())[:300] if i.detail else ""]
+        lines.append(f"- {i.id}: {i.title}" + "".join(f" — {x}" for x in extra if x))
+    return "\n".join(lines)
+
+
+async def plan_todos(cfg: Config, meeting: Meeting, llm: LLM, transcript: Block, today: date) -> None:
+    """The second request of the wrap-up: a plan per open to-do of the user's (:class:`AiPlan`). It reuses the
+    summary's system prompt and transcript block, so the prompt cache serves them. It never touches the
+    notes: when it fails, the to-dos just have no plan, and the warning says why."""
+    todos = open_todos(meeting, cfg.user_name)
+    if not todos:
+        return
+    request = (
+        meeting_context(meeting, cfg.user_name, today, cfg.brain.attendees, cfg.brain.language)
+        + (f"\n{business}" if (business := business_context(cfg.brain.business)) else "")
+        + "\n\nThis request is only for the to-do plans (TO-DO PLANS in your instructions): the notes are written. "
+        + f"Write the prompts in the meeting's language ({meeting.language or 'the language spoken'}). "
+        + f"One plan per to-do below, by its id:\n{render_todos(todos)}"
+    )
+    try:
+        wire = await llm.structured(
+            model=cfg.brain.summary_model,
+            system=SUMMARY_SYSTEM,
+            content=[transcript, text_block(request)],
+            schema=WireTodoPlans,
+            max_tokens=min(16000, 1000 + PLAN_TOKENS_PER_TODO * len(todos)),
+            effort=cfg.brain.summary_effort,
+        )
+    except LLMError as exc:
+        log.warning("to-do plans failed (%s); the notes are kept, the to-dos have no plan", exc)
+        return
+    apply_plans(meeting, wire.plans, cfg.user_name)
 
 
 def is_yours(item: Item, user_name: str) -> bool:

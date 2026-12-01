@@ -8,7 +8,15 @@ from helpers import OTHER_MEETING, WEDNESDAY, seg
 from voicestream.brain import summarizer as summarizer_mod
 from voicestream.brain.llm import LLMError, ScriptedLLM
 from voicestream.brain.prompts import SUMMARY_SYSTEM
-from voicestream.brain.schema import WireClassification, WireContact, WireNewItem, WireSummary, WireTodoPlan, WireUpdate
+from voicestream.brain.schema import (
+    WireClassification,
+    WireContact,
+    WireNewItem,
+    WireSummary,
+    WireTodoPlan,
+    WireTodoPlans,
+    WireUpdate,
+)
 from voicestream.brain.summarizer import full_transcript, keep_yours, rerender, summarize
 from voicestream.brain.tracker import ExtractedItem, ExtractionResult, ItemTracker
 from voicestream.config import Config
@@ -49,7 +57,7 @@ def _summary(**kw: object) -> WireSummary:
     base: dict[str, object] = dict(title="Q4 planning", tldr="We planned Q4.", notes_markdown="## Summary\n- Planned Q4",
                                    updates=[], missing_items=[], participants=[], speakers=[], language="en",
                                    followup_subject="", followup_body="", template="general", fields=[],
-                                   recap_overview="", recap_discussed=[], recap_next_steps=[], classification=OTHER_MEETING, todo_plans=[])
+                                   recap_overview="", recap_discussed=[], recap_next_steps=[], classification=OTHER_MEETING)
     return WireSummary(**{**base, **kw})
 
 
@@ -80,10 +88,15 @@ async def test_summary_applies_corrections_and_writes_notes(cfg: Config) -> None
 
 async def test_summary_request_layout(cfg: Config) -> None:
     m, tracker = _meeting()
-    llm = ScriptedLLM([_summary()])
+    llm = ScriptedLLM([_summary(), WireTodoPlans(plans=[])])
     await summarize(cfg, m, tracker, llm, today=WEDNESDAY)
-    (call,) = llm.calls
+    call, plans = llm.calls
     assert (call["model"], call["system"], call["schema"]) == (cfg.brain.summary_model, SUMMARY_SYSTEM, WireSummary)
+    # the to-do plans: their own request after the notes, on the same system prompt and transcript block (cached)
+    assert (plans["model"], plans["system"], plans["schema"]) == (cfg.brain.summary_model, SUMMARY_SYSTEM, WireTodoPlans)
+    assert plans["content"][0] is call["content"][0]
+    asked = plans["content"][1]["text"]
+    assert "- A2: Send the deck" in asked and "A1:" not in asked and "D1:" not in asked  # yours, open, to-dos only
     transcript, context = call["content"]
     assert transcript["cache_control"] == {"type": "ephemeral"}
     assert transcript["text"] == f"<transcript>\n{full_transcript(m)}\n</transcript>"
@@ -223,7 +236,7 @@ async def test_the_wrap_up_classifies_a_prospect_meeting(cfg: Config) -> None:
     assert c.proposal_item == "A2" and c.followup_items == ["A1"]  # real to-dos only, the proposal never a follow-up
     assert [(x.name, x.email, x.role) for x in c.contacts] == [("Julie Martin", "julie@gaia.fr", "directrice")]
     assert not c.by_you
-    (call,) = llm.calls
+    call = llm.calls[0]
     assert "The user's business: Social Creative Agency: video creation for French SMBs" in call["content"][1]["text"]
     lines = notes.splitlines()
     assert lines[4] == "**Prospect** · GAIA · découverte"  # under the date line
@@ -303,39 +316,61 @@ async def test_each_of_your_to_dos_gets_a_plan_with_ai(cfg: Config) -> None:
     m, tracker = _meeting()  # A1 update the roadmap (Sam), A2 send the deck (Alex: you)
     m.items["A2"].pushed["twenty"] = "twenty:tasks/x"
     rev = m.items["A2"].revision
-    llm = ScriptedLLM([_summary(
-        missing_items=[_missing("Draft the offsite agenda", owner="Alex")],
-        todo_plans=[
+    llm = ScriptedLLM([
+        _summary(missing_items=[_missing("Draft the offsite agenda", owner="Alex")]),
+        WireTodoPlans(plans=[
             _plan("A1", "ai", "Write Sam's roadmap."),  # Sam's: not yours to plan
             _plan("A2", "both", "  Draft a deck on Q4 pricing for Acme. [to fill in: prices]  ", "Check the figures and  send it."),
-            _plan("draft the offsite AGENDA", "ai", "Draft a one-day offsite agenda.", "ignored for an AI-only to-do"),
+            _plan("A3", "ai", "Draft a one-day offsite agenda.", "ignored for an AI-only to-do"),
             _plan("D1", "ai", "Decide."),  # a decision is no to-do
             _plan("Z9", "you", "", "Nothing"),
-        ])])
+        ]),
+    ])
     await summarize(cfg, m, tracker, llm, today=WEDNESDAY)
 
+    added = next(i for i in m.items.values() if i.title == "Draft the offsite agenda")
+    assert added.id == "A3" and f"- A3: Draft the offsite agenda" in llm.calls[1]["content"][1]["text"]  # found at the wrap-up
     assert m.items["A1"].ai_plan is None and m.items["D1"].ai_plan is None
     plan = m.items["A2"].ai_plan
     assert plan is not None and (plan.who, plan.you_do) == ("both", "Check the figures and send it.")
     assert plan.prompt == "Draft a deck on Q4 pricing for Acme. [to fill in: prices]"
     assert m.items["A2"].revision == rev + 1  # already in a tool: its task body is updated with the plan
-    added = next(i for i in m.items.values() if i.title == "Draft the offsite agenda")
     assert added.ai_plan is not None and (added.ai_plan.who, added.ai_plan.you_do) == ("ai", "")
-    assert "todo_plans" in SUMMARY_SYSTEM and "[à compléter]" in SUMMARY_SYSTEM
+    assert "TO-DO PLANS" in SUMMARY_SYSTEM and "[à compléter]" in SUMMARY_SYSTEM
+    assert "todo_plans" not in WireSummary.model_fields  # never in the notes' own reply again (0.5.0)
 
-    llm = ScriptedLLM([_summary(todo_plans=[_plan("A2", "ai", "  ", "")])])  # an AI part without a prompt is yours
+    llm = ScriptedLLM([_summary(), WireTodoPlans(plans=[_plan("A2", "ai", "  ", "")])])  # an AI part without a prompt is yours
     await summarize(cfg, m, tracker, llm, today=WEDNESDAY)
     assert m.items["A2"].ai_plan is not None and m.items["A2"].ai_plan.who == "you"
+
+
+async def test_the_notes_and_the_follow_up_email_survive_failed_plans(cfg: Config, caplog: pytest.LogCaptureFixture) -> None:
+    """0.5.0 asked for the plans in the notes' own reply: a long one failed, and the meeting got basic notes
+    and no follow-up email. Now a plan that fails costs only the plans."""
+    m, tracker = _meeting()
+    wire = _summary(followup_subject="Q4 recap", followup_body="Thanks all.\n- Deck on Friday")
+    notes = await summarize(cfg, m, tracker, ScriptedLLM([wire, LLMError("APITimeoutError: Request timed out.")]), today=WEDNESDAY)
+    assert m.followup_email is not None and m.followup_email.subject == "Q4 recap"
+    assert m.template == "general" and "Planned Q4" in notes
+    assert all(i.ai_plan is None for i in m.items.values())
+    assert "to-do plans failed (APITimeoutError: Request timed out.); the notes are kept" in caplog.text
+
+
+async def test_no_plan_request_without_an_open_to_do_of_yours(cfg: Config) -> None:
+    m, tracker = _meeting()
+    m.items["A2"].status = ItemStatus.DONE  # the only to-do of yours is done; Sam's isn't yours to plan
+    llm = ScriptedLLM([_summary()])
+    await summarize(cfg, m, tracker, llm, today=WEDNESDAY)
+    assert [c["schema"] for c in llm.calls] == [WireSummary]
 
 
 async def test_no_plans_when_you_turn_them_off(cfg: Config) -> None:
     cfg.brain.todo_prompts = False
     m, tracker = _meeting()
-    llm = ScriptedLLM([_summary(todo_plans=[_plan("A2", "ai", "Draft the deck.")])])
+    llm = ScriptedLLM([_summary()])
     await summarize(cfg, m, tracker, llm, today=WEDNESDAY)
     assert m.items["A2"].ai_plan is None
-    (call,) = llm.calls
-    assert "To-do plans: not wanted" in call["content"][1]["text"]
+    assert [c["schema"] for c in llm.calls] == [WireSummary]
 
 
 def test_a_task_body_carries_the_plan() -> None:
