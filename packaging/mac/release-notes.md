@@ -1,4 +1,4 @@
-<!-- release notes for 0.6.0 -->
+<!-- release notes for 0.6.1 -->
 <!-- The top of every GitHub release page (mac-app.yml adds the list of changes below it). The line above
      names the version they are for: the release workflow refuses another (packaging/release.py), so update
      both before you release. "New in this version" is what the app's update banner shows (1500 characters). -->
@@ -13,14 +13,13 @@ or 11. You need a Claude API key
 
 ### New in this version
 
-- **Voicestream for Windows.** The app now exists for Windows 10 and 11 too:
-  `Voicestream-…-windows-x64.zip` below. It hears your microphone and the meeting's audio,
-  transcribes on your PC or in the cloud, and opens in your browser. Its icon next to the clock
-  starts and stops a meeting, shows a red dot while it records, and quits (the meeting is saved
-  first). Start it a second time: the running app opens, no second copy records.
-- **Every release has both apps.** A version comes out only when the Mac and the Windows app are
-  both ready.
-- **Meetings list.** On Windows, a meeting you renamed could keep its old title in the list: fixed.
+- **Your notes and follow-up email are back.** Since 0.5.0, a meeting could end with basic notes
+  and no follow-up email: a prompt for each of your to-dos made the end-of-meeting request to
+  Claude much longer, long enough to fail. The to-do prompts now come in a second request, after the
+  notes: if it fails, only the prompts are missing, never the notes or the email. Long answers also
+  get the time they need instead of a fixed 90 seconds.
+- **Meetings that got basic notes:** open each one and click **Rewrite notes**. Claude writes them
+  again from the transcript, with the follow-up email.
 
 ### Install
 

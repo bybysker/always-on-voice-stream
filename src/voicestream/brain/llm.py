@@ -119,6 +119,17 @@ def model_params(model: str, effort: str | None) -> dict[str, Any]:
     return params
 
 
+MIN_TOKENS_PER_S = 40
+"""The slowest output speed a call is given time for: a long answer (the end-of-meeting notes) takes
+minutes, and a timeout cut there turned the notes into basic ones (0.5.0)."""
+
+
+def call_timeout(timeout: float, max_tokens: int) -> float:
+    """Seconds a call may take: the client's timeout, or the time to write ``max_tokens`` at
+    :data:`MIN_TOKENS_PER_S` when that is longer."""
+    return max(timeout, max_tokens / MIN_TOKENS_PER_S)
+
+
 class ClaudeLLM(LLM):
     def __init__(
         self,
@@ -129,6 +140,7 @@ class ClaudeLLM(LLM):
         client: Any = None,
     ) -> None:
         super().__init__(on_usage)
+        self.timeout = timeout
         if client is not None:
             self.client = client
             return
@@ -201,6 +213,7 @@ class ClaudeLLM(LLM):
             system=[text_block(system, cache=True)],
             messages=[{"role": "user", "content": list(content)}],
             output_config=output_config,
+            timeout=call_timeout(self.timeout, max_tokens),
             **params,
         )
         self._account(model, resp, usage_hook)
@@ -230,6 +243,7 @@ class ClaudeLLM(LLM):
             max_tokens=max_tokens,
             system=[text_block(system, cache=True)],
             messages=[{"role": "user", "content": list(content)}],
+            timeout=call_timeout(self.timeout, max_tokens),
             **model_params(model, effort),
         )
         self._account(model, resp, usage_hook)

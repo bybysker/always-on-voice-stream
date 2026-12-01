@@ -22,7 +22,7 @@ from voicestream.agents.runner import Engine, EngineResult
 from voicestream.audio.base import AudioSource, Clock, float_to_int16
 from voicestream.audio.file import WavFileSource
 from voicestream.brain.llm import ScriptedLLM
-from voicestream.brain.schema import WireClassification, WireExtraction, WireNewItem, WireSummary, WireUpdate
+from voicestream.brain.schema import WireClassification, WireExtraction, WireNewItem, WireSummary, WireTodoPlans, WireUpdate
 from voicestream.config import Config
 from voicestream.costs import CostMeter
 from voicestream.events import EventBus
@@ -173,14 +173,17 @@ async def test_recording_to_notes_todos_and_costs(cfg: Config, tmp_path: Path) -
         notes_markdown="## Summary\n\n- Acme asked twice for revised pricing.",
         updates=[_update("A2", due_date="2026-10-20")], participants=["Sam"], language="en",
     )
-    llm = ScriptedLLM([extraction, summary])
+    llm = ScriptedLLM([extraction, summary, _wire(WireTodoPlans, plans=[])])
     clock = Clock()
     h = Harness(cfg, _wav_sources(tmp_path, clock, mic=bursts(3)), {"mic": lines}, llm=llm, clock=clock)
     await asyncio.wait_for(h.a.run(), 30)
 
-    # what Claude was asked: the live pass sees numbered lines, the summary sees everything + live items
-    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireSummary]
-    live, final = llm.calls
+    # what Claude was asked: the live pass sees numbered lines, the summary sees everything + live items,
+    # then a separate request plans the user's to-dos (never Sam's) on the same cached transcript
+    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireSummary, WireTodoPlans]
+    live, final, plans = llm.calls
+    assert (plans["system"], plans["content"][0]) == (final["system"], final["content"][0])
+    assert "Draft the launch email" in plans["content"][1]["text"] and "pricing deck" not in plans["content"][1]["text"]
     assert live["model"] == cfg.brain.model and final["model"] == cfg.brain.summary_model
     transcript_block = live["content"][0]
     assert transcript_block["cache_control"] == {"type": "ephemeral"}
@@ -229,7 +232,7 @@ async def test_recording_to_notes_todos_and_costs(cfg: Config, tmp_path: Path) -
     assert started["extraction"] == "claude" and started["backend"] == cfg.transcription.backend
 
     cost = h.events("assistant.stopped")[0].data["cost"]["session"]
-    prices = [cfg.pricing.llm_per_mtok[m] for m in (cfg.brain.model, cfg.brain.summary_model)]
+    prices = [cfg.pricing.llm_per_mtok[m] for m in (cfg.brain.model, cfg.brain.summary_model, cfg.brain.summary_model)]  # live, notes, plans
     assert cost["llm_usd"] == pytest.approx(sum(1000 * p.input + 100 * p.output for p in prices) / 1e6)  # ScriptedLLM usage
     assert set(cost["tokens"]) == {cfg.brain.model, cfg.brain.summary_model}
     assert cost["stt_minutes"] == pytest.approx(sum(u.duration for u in h.transcribers["mic"].calls) / 60)

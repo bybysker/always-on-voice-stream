@@ -14,7 +14,7 @@ import httpx
 import pytest
 from anthropic import transform_schema
 
-from voicestream.brain.llm import ClaudeLLM, LLMError, LLMUnavailable, image_block, model_params, text_block
+from voicestream.brain.llm import ClaudeLLM, LLMError, LLMUnavailable, call_timeout, image_block, model_params, text_block
 from voicestream.brain.schema import WireExtraction, WireSummary
 from voicestream.costs import TokenUsage
 
@@ -114,6 +114,15 @@ async def test_structured_request_shape_and_parsing() -> None:
     assert call["thinking"] == {"type": "disabled"}
     assert not {"temperature", "top_p", "tool_choice", "tools", "betas"} & set(call)
     assert usages == [TokenUsage("claude-haiku-5-5", 50, 20, 4000, 300)]
+
+
+async def test_a_long_answer_gets_the_time_to_be_written() -> None:
+    """The end-of-meeting notes can take minutes: a fixed 90-second cut turned them into basic notes (0.5.0)."""
+    llm, client, _ = _llm(_resp(json.dumps(EMPTY)), _resp(json.dumps(EMPTY)))
+    await _structured(llm)  # max_tokens 1234: the client's 90 s
+    await llm.structured(model="claude-sonnet-5-5", system="S", content=[text_block("x")], schema=WireExtraction, max_tokens=12000)
+    assert [c["timeout"] for c in client.messages.calls] == [90.0, 300.0]  # 12000 tokens at 40 a second
+    assert call_timeout(90.0, 2000) == 90.0 and call_timeout(30.0, 16000) == 400.0
 
 
 async def test_structured_on_opus_sends_no_thinking_param() -> None:
