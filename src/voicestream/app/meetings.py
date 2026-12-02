@@ -536,7 +536,7 @@ class Meetings:
         self.host.bus.publish("meeting.people", **people_event(meeting), folder=d.name)
         return {**people_event(meeting), "folder": d.name}
 
-    def classify(self, folder: str, kind: str, company: str) -> dict[str, Any]:
+    def classify(self, folder: str, kind: str, company: str, company_ref: str = "") -> dict[str, Any]:
         """What the meeting was, as you say: a client or prospect meeting (with its company), or not. Its notes
         say it again; your CRM gets it with the next push (a meeting being recorded: with its wrap-up, which
         keeps what you said)."""
@@ -546,7 +546,8 @@ class Meetings:
         else:
             meeting, d = self._editable(folder)
             where = d.name
-        meeting.classification = (meeting.classification or Classification()).set_by_you(kind, company)
+        meeting.classification = (meeting.classification or Classification()).set_by_you(kind, company, company_ref)
+        meeting.crm_notices.clear()  # what was wrong with the last push is for the next one to say again
         if s is not None:
             s.save_soon()
         else:
@@ -564,9 +565,27 @@ class Meetings:
         sinks = s.dispatcher.sinks if s is not None else self._sinks()[0]
         return [
             {"sink": sink.name, "files": sink.accepts_meeting(meeting), "reason": sink.skip_reason(meeting),
-             "sent": sink.name in meeting.notes_ref}
+             "sent": sink.name in meeting.notes_ref, "picker": type(sink).search_companies is not BaseSink.search_companies,
+             "notice": n.model_dump(mode="json") if (n := meeting.crm_notices.get(sink.name)) else None}
             for sink in sinks if type(sink).accepts_meeting is not BaseSink.accepts_meeting
         ]
+
+    async def crm_companies(self, query: str) -> dict[str, Any]:
+        """The companies your CRM has whose name contains ``query``, for the client picker (meeting page and
+        Live). ``{"sink", "companies"}``; no CRM with companies: ``{"sink": None, "companies": []}``."""
+        from ..sinks.base import Sink as BaseSink
+
+        sinks, temporary = self._sinks()
+        try:
+            for sink in sinks:
+                if type(sink).search_companies is BaseSink.search_companies:
+                    continue
+                found = await sink.search_companies(query)
+                return {"sink": sink.name, "companies": found or []}
+            return {"sink": None, "companies": []}
+        finally:
+            if temporary:
+                await _close(sinks)
 
     def name_voice(self, folder: str, voice: int, name: str) -> dict[str, Any]:
         """A voice heard on the meeting audio, named by you ("Speaker 2" is Julie; ``""``: no name again). The name

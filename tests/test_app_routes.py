@@ -329,7 +329,8 @@ def test_a_meeting_is_classified_by_hand(client: TestClient, host: AppHost, monk
     host.cfg.sinks["twenty"] = {"enabled": True, "base_url": "https://crm.example.com"}
     d = client.get(f"/api/meetings/{PLANNING}").json()
     assert d["meeting"]["classification"] is None
-    assert d["crm"] == [{"sink": "twenty", "files": False, "reason": "the meeting isn't classified yet", "sent": False}]
+    assert d["crm"] == [{"sink": "twenty", "files": False, "reason": "the meeting isn't classified yet", "sent": False,
+                         "picker": True, "notice": None}]
 
     r = client.post(f"/api/meetings/{PLANNING}/classification", json={"kind": "prospect", "company": "  GAÏA   SAS "})
     assert r.status_code == 200
@@ -344,12 +345,37 @@ def test_a_meeting_is_classified_by_hand(client: TestClient, host: AppHost, monk
     row = client.get("/api/meetings?q=gaia").json()["meetings"]
     assert [m["classification"]["company"] for m in row] == ["GAÏA SAS"]
 
+    # the company picked in the client picker: its CRM record goes with it
+    ref = "twenty:companies/7c3e0b4e-1f2a-4b3c-9d8e-0a1b2c3d4e5f"
+    r = client.post(f"/api/meetings/{PLANNING}/classification", json={"kind": "client", "company": "GAÏA", "company_ref": ref})
+    assert r.json()["classification"]["company_ref"] == ref
+    r = client.post(f"/api/meetings/{PLANNING}/classification", json={"kind": "client", "company": "Gaïa Studio"})
+    assert r.json()["classification"]["company_ref"] == ""  # a name typed again: no record of its own
+
     r = client.post(f"/api/meetings/{PLANNING}/classification", json={"kind": "other", "company": "GAIA"})
     assert r.json()["classification"]["company"] == "" and r.json()["crm"][0]["files"] is False
-    for bad in ({"kind": "vip"}, {"kind": "client", "company": "x" * 161}, {"kind": "client", "company": "a\nb"}, {}):
+    for bad in ({"kind": "vip"}, {"kind": "client", "company": "x" * 161}, {"kind": "client", "company": "a\nb"}, {},
+                {"kind": "client", "company": "GAIA", "company_ref": "twenty:companies/x?y=1"}):
         assert client.post(f"/api/meetings/{PLANNING}/classification", json=bad).status_code == 400, bad
     assert client.post(f"/api/meetings/{LIVE_ELSEWHERE}/classification", json={"kind": "client"}).status_code == 409
     assert TwentySink  # the sink the app asked, built from the settings
+
+
+def test_the_client_picker_asks_the_crm(client: TestClient, host: AppHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    from voicestream.sinks.twenty import TwentySink
+
+    asked: list[str] = []
+
+    async def search(self: TwentySink, query: str) -> list[dict[str, str]]:
+        asked.append(query)
+        return [{"ref": "twenty:companies/7c3e0b4e-1f2a-4b3c-9d8e-0a1b2c3d4e5f", "name": "GAÏA", "detail": "gaia.fr"}]
+
+    monkeypatch.setattr(TwentySink, "search_companies", search)
+    assert client.get("/api/crm/companies?q=ga").json() == {"sink": None, "companies": []}  # no CRM enabled
+    host.cfg.sinks["twenty"] = {"enabled": True, "base_url": "https://crm.example.com"}
+    assert client.get("/api/crm/companies?q=g").json()["companies"] == [] and asked == []  # one letter: too little
+    got = client.get("/api/crm/companies?q=  gaï  a ").json()
+    assert got["sink"] == "twenty" and got["companies"][0]["name"] == "GAÏA" and asked == ["gaï a"]
 def test_downloading_a_meetings_summary_and_transcript(client: TestClient) -> None:
     r = client.get(f"/api/meetings/{PLANNING}/export?what=summary&format=pdf")
     assert r.status_code == 200 and r.headers["content-type"] == "application/pdf" and r.content.startswith(b"%PDF-1.4")

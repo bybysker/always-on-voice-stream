@@ -9,9 +9,17 @@ whichever speech-to-text backend runs.
 
 ::
 
-    meeting audio ─ utterance ─▶ fbank (80 mel) ─▶ ResNet34 ─▶ embedding ─▶ nearest voice ≥ threshold?
-                                                                              yes: that voice (its centroid moves)
-                                                                              no:  a new voice, "Speaker N"
+    meeting audio ─ utterance ─▶ fbank (80 mel) ─▶ ResNet34 ─▶ embedding ─▶ nearest voice:
+        ≥ SAME_VOICE                         that voice (its centroid moves)
+        between NEW_VOICE and SAME_VOICE     unsure: the nearest voice, its centroid unmoved
+        < NEW_VOICE, a line of ≥ 2 s         maybe someone new: a new voice once CONFIRM such lines agree,
+                                             the nearest voice until then
+    meeting ends ─▶ consolidate(): every line again against every voice; voices that are one person merged,
+                    voices of a few seconds given to the nearest; numbered again in order of appearance
+
+One person is the starting assumption: a second voice needs clear and repeated evidence. Before 0.7.0 one odd
+line (a laugh, a noisy second, a network glitch) was enough to make "Speaker 2", and one person on a phone
+line could end up as three or four voices.
 
 Only a meeting's own voices are kept, and only while it lasts: the embeddings are dropped with the
 meeting, never written to disk (a stored voiceprint that identifies someone is biometric data). What a
@@ -57,6 +65,18 @@ SAME_VOICE = 0.4
 the same person scores 0.5–0.75, two people below 0.25; at telephone quality 0.4 still puts 97 % of lines on the
 right voice (0.35: 90 %). Above it, one person may now and then become two voices — fixed by giving both one name;
 below it, two people would share a voice, which no name can undo."""
+NEW_VOICE = 0.25
+"""Below this against every voice heard, a line may be someone new: two people score under it, the same person
+almost never. Between it and :data:`SAME_VOICE` a line is unsure: it goes to the nearest voice, unmoved."""
+MIN_NEW_VOICE_S = 2.0
+"""A line shorter than this never starts a voice: too little of it to be sure."""
+CONFIRM = 2
+"""Lines that must agree (≥ :data:`SAME_VOICE` among themselves) before a new voice is told."""
+MERGE_VOICES = 0.5
+"""At the end, two voices whose average voices are this close are one person (the averages of one person's lines
+sit far closer than any two of its lines; two people's, far below)."""
+SMALL_VOICE_S = 6.0
+"""At the end, a voice with less speech than this is given to the nearest voice (unless you named it)."""
 MAX_VOICES = 12
 """A meeting never has more voices than this: past it, a line goes to the nearest one."""
 CARRY_OVER_S = 3.0
@@ -187,19 +207,89 @@ async def download(cfg: Config, client: httpx.AsyncClient | None = None) -> Path
 # ---------------------------------------------------------------- clustering
 
 
-@dataclass
+@dataclass(eq=False)
 class _Voice:
     number: int
     centroid: np.ndarray
     count: int = 1
 
 
+@dataclass(eq=False)
+class _Line:
+    t_start: float
+    seconds: float
+    emb: np.ndarray
+    voice: int
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    return v / max(float(np.linalg.norm(v)), 1e-9)
+
+
+def _nearest(voices: list[_Voice], emb: np.ndarray) -> tuple[_Voice | None, float]:
+    best, score = None, -1.0
+    for v in voices:
+        s = float(np.dot(emb, _unit(v.centroid)))
+        if s > score:
+            best, score = v, s
+    return best, score
+
+
+MAX_REGROUP_LINES = 2500
+"""Past this many lines the end-of-meeting pass keeps the voices found live (its time grows with the cube)."""
+
+
+def _agglomerate(embs: np.ndarray, threshold: float) -> list[list[int]]:
+    """Lines grouped from scratch: the two groups whose average voices are closest become one, until no two
+    are at least ``threshold`` alike. Returns the groups, as line indexes."""
+    n = len(embs)
+    sums = embs.astype(np.float64).copy()
+    alive = np.ones(n, dtype=bool)
+    groups: list[list[int]] = [[i] for i in range(n)]
+    units = sums / np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-9)
+    sim = units @ units.T
+    np.fill_diagonal(sim, -np.inf)
+    while alive.sum() > 1:
+        flat = int(np.argmax(sim))
+        a, b = divmod(flat, n)
+        if sim[a, b] < threshold:
+            break
+        sums[a] += sums[b]
+        groups[a] += groups[b]
+        groups[b] = []
+        alive[b] = False
+        sim[b, :] = -np.inf
+        sim[:, b] = -np.inf
+        ua = sums[a] / max(float(np.linalg.norm(sums[a])), 1e-9)
+        units[a] = ua
+        row = units @ ua
+        row[~alive] = -np.inf
+        row[a] = -np.inf
+        sim[a, :] = row
+        sim[:, a] = row
+    return [g for g in groups if g]
+
+
+@dataclass
+class Consolidation:
+    """What :meth:`VoiceClusters.consolidate` decided: each embedded line's voice (by its start, as given to
+    :meth:`VoiceClusters.assign`) and, for lines placed without an embedding, each old voice's new number."""
+
+    lines: dict[float, int]
+    voices: dict[int, int]
+
+
 @dataclass
 class VoiceClusters:
-    """One meeting's voices, grouped as lines come in. Lives in memory only."""
+    """One meeting's voices, grouped as lines come in, then once more when it ends. Lives in memory only."""
 
     threshold: float = SAME_VOICE
+    new_below: float = NEW_VOICE
     voices: list[_Voice] = field(default_factory=list)
+    pending: list[_Voice] = field(default_factory=list)
+    """Voices maybe heard: lines far from every voice, waiting for :data:`CONFIRM` of them to agree."""
+    lines: list[_Line] = field(default_factory=list)
+    """Every line placed from its embedding, for :meth:`consolidate` (memory only, gone with the meeting)."""
     _last: tuple[int, float] | None = None
     """(voice, end time) of the last line placed."""
 
@@ -211,19 +301,124 @@ class VoiceClusters:
                 self._last = (last[0], t_end)
                 return last[0]
             return None
-        best, score = None, -1.0
-        for v in self.voices:
-            s = float(np.dot(emb, v.centroid / max(float(np.linalg.norm(v.centroid)), 1e-9)))
-            if s > score:
-                best, score = v, s
-        if best is None or (score < self.threshold and len(self.voices) < MAX_VOICES):
-            best = _Voice(len(self.voices) + 1, emb.copy())
-            self.voices.append(best)
-        else:
+        best, score = _nearest(self.voices, emb)
+        if best is None:
+            best = self._new(emb)
+        elif score >= self.threshold or len(self.voices) >= MAX_VOICES:
             best.centroid = best.centroid + (emb - best.centroid) / (best.count + 1)  # running mean
             best.count += 1
+        elif score < self.new_below and t_end - t_start >= MIN_NEW_VOICE_S:
+            best = self._maybe_new(emb) or best
+        # else unsure: the nearest voice, which this line doesn't move
+        self.lines.append(_Line(t_start, t_end - t_start, emb, best.number))
         self._last = (best.number, t_end)
         return best.number
+
+    def _new(self, emb: np.ndarray, count: int = 1) -> _Voice:
+        v = _Voice(len(self.voices) + 1, emb.copy(), count)
+        self.voices.append(v)
+        return v
+
+    def _maybe_new(self, emb: np.ndarray) -> _Voice | None:
+        """A line far from every voice: a new voice once :data:`CONFIRM` such lines agree, else ``None``."""
+        cand, score = _nearest(self.pending, emb)
+        if cand is None or score < self.threshold:
+            cand = _Voice(0, emb.copy())
+            self.pending = [*self.pending[-19:], cand]
+        else:
+            cand.centroid = cand.centroid + (emb - cand.centroid) / (cand.count + 1)
+            cand.count += 1
+        if cand.count < CONFIRM:
+            return None
+        self.pending = [p for p in self.pending if p is not cand]
+        return self._new(cand.centroid, cand.count)
+
+    def consolidate(self, names: dict[int, str] | None = None) -> Consolidation:
+        """The meeting's voices once it has ended, from all its lines at once: every line goes to the voice it
+        is nearest, voices closer than :data:`MERGE_VOICES` become one, a voice with less than
+        :data:`SMALL_VOICE_S` of speech joins the nearest, and the voices are numbered again in order of
+        appearance. ``names``: voices named so far (by you): two of them with different names stay apart, and
+        a named voice is never folded into another."""
+        names = {k: " ".join(v.split()).casefold() for k, v in (names or {}).items() if v.strip()}
+        if not self.lines:
+            return Consolidation({}, {})
+        groups: dict[int, list[_Line]] = {}
+        if not names and len(self.lines) <= MAX_REGROUP_LINES:
+            # nothing named yet: the voices again from scratch, so a person the live pass missed is found too
+            found = _agglomerate(np.stack([x.emb for x in self.lines]), MERGE_VOICES)
+            for k, idx in enumerate(found):
+                groups[-(k + 1)] = [self.lines[i] for i in idx]
+        else:
+            for line in self.lines:
+                groups.setdefault(line.voice, []).append(line)
+
+        def centroid(ls: list[_Line]) -> np.ndarray:
+            return _unit(np.mean([x.emb for x in ls], axis=0))
+
+        def label(numbers: set[int]) -> str | None:
+            found = {names[n] for n in numbers if n in names}
+            return found.pop() if len(found) == 1 else ("" if found else None)
+
+        members: dict[int, set[int]] = {v: {v} for v in groups}  # final voice → the voices it took in
+        for _ in range(3):  # each line to its nearest voice, then the voices again from their lines
+            cents = {v: centroid(ls) for v, ls in groups.items() if ls}
+            if len(cents) < 2:
+                break
+            regrouped: dict[int, list[_Line]] = {v: [] for v in groups}
+            for line in self.lines:
+                regrouped[max(cents, key=lambda v: float(np.dot(line.emb, cents[v])))].append(line)
+            for v in [v for v, ls in regrouped.items() if not ls and v not in names]:
+                # every line of it is nearer another voice: what it stood for goes to the nearest one
+                into = max((k for k in cents if k != v and k in regrouped), key=lambda k: float(np.dot(cents[v], cents[k])))
+                members[into] |= members.pop(v)
+                del regrouped[v]
+            groups = regrouped
+
+        def apart(a: int, b: int) -> bool:
+            la, lb = label(members[a]), label(members[b])
+            return la == "" or lb == "" or (la is not None and lb is not None and la != lb)
+
+        def join(into: int, other: int) -> None:
+            groups[into] = groups[into] + groups.pop(other)
+            members[into] |= members.pop(other)
+
+        while len(groups) > 1:  # one person heard as several voices
+            cents = {v: centroid(ls) for v, ls in groups.items() if ls}
+            pairs = [(float(np.dot(cents[a], cents[b])), a, b) for a in cents for b in cents if a < b and not apart(a, b)]
+            best = max(pairs, default=None)
+            if best is None or best[0] < MERGE_VOICES:
+                break
+            _, a, b = best
+            if sum(x.seconds for x in groups[a]) >= sum(x.seconds for x in groups[b]):
+                join(a, b)
+            else:
+                join(b, a)
+        while len(groups) > 1:  # a few seconds of an odd voice
+            small = [v for v, ls in groups.items()
+                     if ls and sum(x.seconds for x in ls) < SMALL_VOICE_S and label(members[v]) is None]
+            if not small:
+                break
+            v = min(small, key=lambda k: sum(x.seconds for x in groups[k]))
+            cents = {k: centroid(ls) for k, ls in groups.items() if ls and k != v and not apart(k, v)}
+            settled = {k: c for k, c in cents.items() if k not in small}
+            cents = settled or cents  # to a voice that is someone, not to another odd few seconds
+            if not cents:
+                break
+            mine = centroid(groups[v])
+            join(max(cents, key=lambda k: float(np.dot(mine, cents[k]))), v)
+
+        order = sorted(groups, key=lambda v: min((x.t_start for x in groups[v]), default=float("inf")))
+        number = {v: i + 1 for i, v in enumerate(order)}
+        lines = {x.t_start: number[v] for v, ls in groups.items() for x in ls}
+        # a live voice's new number: where most of its lines went (for its lines placed without an embedding)
+        votes: dict[int, dict[int, float]] = {}
+        for x in self.lines:
+            new = lines[x.t_start]
+            votes.setdefault(x.voice, {}).setdefault(new, 0.0)
+            votes[x.voice][new] += x.seconds
+        renumber = {old: max(v, key=lambda k: v[k]) for old, v in votes.items()}
+        renumber.update({old: number[v] for v, olds in members.items() for old in olds if old > 0 and old not in renumber})
+        return Consolidation(lines, renumber)
 
 
 @dataclass

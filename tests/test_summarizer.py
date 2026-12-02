@@ -278,10 +278,12 @@ async def test_a_rewritten_summary_keeps_the_kind_and_company_you_set(cfg: Confi
 
 
 def test_keep_yours_keeps_your_contacts_when_claude_names_another_company() -> None:
-    yours = Classification(kind="prospect", company="Gaïa", by_you=True, contacts=[ClientContact(name="Julie")])
+    yours = Classification(kind="prospect", company="Gaïa", company_ref="twenty:companies/x", by_you=True,
+                           contacts=[ClientContact(name="Julie")])
     new = Classification(kind="prospect", company="Acme", confidence=0.8, contacts=[ClientContact(name="Bob")], step="proposal")
     kept = keep_yours(yours, new)
     assert (kept.company, [c.name for c in kept.contacts], kept.step) == ("Gaïa", ["Julie"], "proposal")
+    assert kept.company_ref == "twenty:companies/x"  # the CRM record you picked stays with your company
     assert keep_yours(None, new) is new
     assert keep_yours(new, yours) is yours  # Claude's own earlier reading is replaced
 async def test_the_summary_for_the_participants_is_kept_with_the_items_you_left_out() -> None:

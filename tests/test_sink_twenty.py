@@ -16,7 +16,7 @@ import pytest
 
 from voicestream.config import Config
 from voicestream.dispatch import Dispatcher, pending_review
-from voicestream.models import Classification, ClientContact, Item, ItemKind, ItemStatus, Meeting
+from voicestream.models import Classification, ClientContact, CrmNotice, Item, ItemKind, ItemStatus, Meeting
 from voicestream.sinks.base import SinkError, build_sinks
 from voicestream.sinks.twenty import TwentyConfig, TwentySink, company_key, note_body, record_id, Filed
 
@@ -286,8 +286,10 @@ async def test_a_won_prospect_with_a_won_deal_gets_a_new_deal() -> None:
 async def test_no_records_are_created_when_create_records_is_off_or_the_name_is_ambiguous() -> None:
     sink = make_sink(create_records=False)
     fake = FakeTwenty(sink)
-    assert await sink.push_notes(gaia_meeting(), NOTES) is None  # nothing to file it on
+    m = gaia_meeting()
+    assert await sink.push_notes(m, NOTES) is None  # nothing to file it on
     assert fake.writes() == []
+    assert m.crm_notices["twenty"].code == "company_not_found" and m.crm_notices["twenty"].company == "Gaïa"  # the page says it
 
     sink = make_sink()
     fake = FakeTwenty(sink)
@@ -296,6 +298,7 @@ async def test_no_records_are_created_when_create_records_is_off_or_the_name_is_
     m = gaia_meeting(contacts=[])
     assert await sink.push_notes(m, NOTES) is None
     assert len(fake.db["companies"]) == 2 and fake.db["opportunities"] == {} and fake.db["notes"] == {}
+    assert m.crm_notices["twenty"].code == "company_ambiguous"
 
 
 async def test_a_first_name_alone_matches_only_among_the_company_people() -> None:
@@ -503,3 +506,34 @@ async def test_proposal_follow_ups_stay_out_when_the_crm_sends_its_own() -> None
     m = gaia_meeting()
     await Dispatcher(cfg, m, [sink]).finalize(None)
     assert len(fake.db["tasks"]) == 2
+
+
+async def test_the_company_you_picked_is_used_as_it_is() -> None:
+    sink = make_sink(create_records=False)
+    fake = FakeTwenty(sink)
+    picked = fake.add("companies", {"name": "Studio Gaïa Créatif"})  # no name lookup would find it from "Gaïa"
+    m = gaia_meeting(company_ref=f"twenty:companies/{picked['id']}", by_you=True)
+    m.crm_notices["twenty"] = CrmNotice(code="company_not_found", company="Gaïa")  # from an earlier push
+    assert await sink.push_notes(m, NOTES) is not None
+    assert {t["targetCompanyId"] for t in fake.db["noteTargets"].values() if t.get("targetCompanyId")} == {picked["id"]}
+    assert not m.crm_notices  # filed: nothing more to say
+
+    # gone from Twenty since: the company is looked up by its name again, and the page says what happened
+    sink = make_sink(create_records=False)
+    fake = FakeTwenty(sink)
+    m = gaia_meeting(company_ref="twenty:companies/7c3e0b4e-1f2a-4b3c-9d8e-0a1b2c3d4e5f", by_you=True)
+    assert await sink.push_notes(m, NOTES) is None and m.crm_notices["twenty"].code == "company_not_found"
+
+
+async def test_the_client_picker_finds_companies_by_part_of_their_name() -> None:
+    sink = make_sink()
+    fake = FakeTwenty(sink)
+    fake.add("companies", {"name": "Agence Gaia Sud"})
+    fake.add("companies", {"name": "GAÏA", "domainName": {"primaryLinkUrl": "https://gaia.fr/"}})
+    fake.add("companies", {"name": "Acme"})
+    got = await sink.search_companies("gaia")
+    assert [c["name"] for c in got] == ["GAÏA", "Agence Gaia Sud"]  # accents ignored, names starting with it first
+    assert got[0]["detail"] == "gaia.fr" and got[0]["ref"].startswith("twenty:companies/")
+    assert [c["name"] for c in await sink.search_companies("gaia sud")] == ["Agence Gaia Sud"]
+    assert await sink.search_companies("  ") == []
+    assert fake.writes() == []  # only reads

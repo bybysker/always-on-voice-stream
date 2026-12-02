@@ -65,22 +65,75 @@ def test_fbank_matches_kaldi() -> None:
 
 
 def test_lines_are_grouped_by_voice() -> None:
+    """One person is the starting assumption: a second voice needs two clear lines that agree."""
     c = voices.VoiceClusters()
     a, b = _unit(1, 0.1, 0), _unit(0, 1, 0.1)
     assert c.assign(a, 0, 3) == 1
-    assert c.assign(b, 4, 6) == 2
-    assert c.assign(_unit(0.9, 0.2, 0.1), 7, 9) == 1  # close to the first voice
-    assert c.assign(_unit(0.1, 0.1, 1), 10, 12) == 3  # far from both: someone new
+    assert c.assign(b, 4, 7) == 1  # far from the only voice, but alone: maybe a laugh, a noisy second
+    assert c.assign(_unit(0.1, 1, 0), 8, 11) == 2  # a second such line agrees: someone new
+    assert c.assign(_unit(0.9, 0.2, 0.1), 12, 15) == 1  # close to the first voice
+    assert c.assign(_unit(0.1, 0.1, 1), 16, 17.5) == 1  # far from both, but too short to start a voice
+    assert c.assign(_unit(0.1, 0.05, 1), 18, 19.5) == 1  # nor with another short one
     # too short to tell: the voice of the line just before, if it was close in time; else none
-    assert c.assign(None, 12.5, 13) == 3
-    assert c.assign(None, 30, 31) is None
+    assert c.assign(None, 20, 20.5) == 1
+    assert c.assign(None, 40, 41) is None
+
+
+def test_an_unsure_line_goes_to_the_nearest_voice_without_moving_it() -> None:
+    c = voices.VoiceClusters()
+    c.assign(_unit(1, 0), 0, 3)
+    before = c.voices[0].centroid.copy()
+    unsure = _unit(1, 2.5)  # cos ≈ 0.37: between NEW_VOICE and SAME_VOICE
+    assert voices.NEW_VOICE < float(_unit(1, 0) @ unsure) < voices.SAME_VOICE
+    assert c.assign(unsure, 4, 7) == 1 and not c.pending
+    assert np.allclose(c.voices[0].centroid, before)
 
 
 def test_a_meeting_never_has_more_voices_than_the_cap() -> None:
     c = voices.VoiceClusters()
     eye = np.eye(voices.MAX_VOICES + 3, dtype=np.float32)
-    got = [c.assign(eye[i], i, i + 1) for i in range(len(eye))]
+    got = [c.assign(eye[i], 10 * k + i, 10 * k + i + 3) for i in range(len(eye)) for k in range(2)]
     assert max(n for n in got if n is not None) == voices.MAX_VOICES
+
+
+def _lines(c: voices.VoiceClusters, embs: list[np.ndarray], seconds: float = 3.0) -> list[int | None]:
+    return [c.assign(e, 10.0 * k, 10.0 * k + seconds) for k, e in enumerate(embs)]
+
+
+def test_the_end_of_the_meeting_keeps_one_person_one_voice() -> None:
+    rng = np.random.default_rng(1)
+    eye = np.eye(16)
+    # lines of one person: about as alike as the real model makes them (0.5–0.75 between two of them)
+    person = [_unit(*(eye[0] + rng.normal(scale=0.15, size=16))) for _ in range(30)]
+    odd = [_unit(*(eye[k] + rng.normal(scale=0.1, size=16))) for k in (5, 9)]  # two odd lines, unlike each other
+    c = voices.VoiceClusters()
+    got = _lines(c, person[:10] + [odd[0]] + person[10:20] + [odd[1]] + person[20:])
+    done = c.consolidate()
+    assert set(done.lines.values()) == {1} and all(done.voices.get(v, v) == 1 for v in got if v is not None)
+
+
+def test_the_end_of_the_meeting_finds_who_the_live_pass_missed() -> None:
+    rng = np.random.default_rng(2)
+    a, b = np.eye(16)[0], np.eye(16)[1]
+    near = lambda v: _unit(*(v + rng.normal(scale=0.15, size=16)))  # noqa: E731
+    order = ["a"] * 4 + ["b"] + ["a"] * 2 + ["b"] * 5 + ["a"] * 3
+    c = voices.VoiceClusters()
+    live = _lines(c, [near(a) if w == "a" else near(b) for w in order])
+    assert live[4] == 1  # b's first line: alone, so on the voice heard so far
+    done = c.consolidate()
+    final = [done.lines[10.0 * k] for k in range(len(order))]
+    assert final == [1 if w == "a" else 2 for w in order]  # numbered in order of appearance
+
+
+def test_voices_you_named_differently_stay_apart_and_a_named_voice_is_kept() -> None:
+    c = voices.VoiceClusters()
+    close = [_unit(1, 0.1, 0), _unit(1, 0.12, 0), _unit(1, 0.1, 0.02)]
+    c.voices = [voices._Voice(1, close[0]), voices._Voice(2, close[1])]
+    c.lines = [voices._Line(0.0, 9.0, close[0], 1), voices._Line(10.0, 2.0, close[1], 2), voices._Line(20.0, 9.0, close[2], 1)]
+    done = c.consolidate({1: "Julie", 2: "Sam"})  # one would be one person; you said two
+    assert done.lines == {0.0: 1, 10.0: 2, 20.0: 1}
+    same = c.consolidate({1: "Julie", 2: " julie"})
+    assert set(same.lines.values()) == {1} and same.voices == {1: 1, 2: 1}
 
 
 def test_the_ring_returns_what_was_heard_between_two_times() -> None:
@@ -151,21 +204,26 @@ async def test_the_meeting_audio_lines_get_their_voices(cfg: Config) -> None:
     a = Assistant(cfg, sources=[], llm=None, sinks=[], always_on=True)
     ring = a._voice_rings["system"] = voices.AudioRing()
     a._embedder = ByLoudness()
-    for k, level in enumerate([2000, 2000, 9000, 9000, 2000, 0, 0, 0]):  # 2 s each: quiet, loud, quiet, silence
+    for k, level in enumerate([2000, 2000, 9000, 9000, 9000, 9000, 2000, 2000, 0, 0, 0, 0]):  # 2 s each
         ring.add(k * 2.0, np.full(32000, level, dtype=np.int16))
-    for text, t in (("Hello", 0.0), ("Bonjour", 4.0), ("Merci", 8.0), ("…", 13.5)):  # "…": silence, no voice
-        await a._route(seg(text, "system", t=t, dur=2.0))
-    await a._route(seg("And me", "mic", t=15.0, dur=1.0))
-    m = a.current.meeting
-    assert [(s.text, s.voice) for s in m.segments] == [("Hello", 1), ("Bonjour", 2), ("Merci", 1), ("…", None), ("And me", None)]
+    for text, t in (("Hello", 0.0), ("Bonjour", 4.0), ("Ça va ?", 8.0), ("Merci", 12.0), ("…", 19.5)):  # "…": silence
+        await a._route(seg(text, "system", t=t, dur=4.0 if text != "…" else 2.0))
+    await a._route(seg("And me", "mic", t=22.0, dur=1.0))
+    session = a.current
+    m = session.meeting
+    # the loud voice is told once two of its lines agree; its first line waits on the voice heard so far
+    assert [(s.text, s.voice) for s in m.segments] == [("Hello", 1), ("Bonjour", 1), ("Ça va ?", 2), ("Merci", 1),
+                                                       ("…", None), ("And me", None)]
     labels = [ev.data["labels"] for ev in a.bus.history if ev.type == "meeting.voices"]
     assert labels == [{"1": "Speaker 1", "2": "Speaker 2"}]  # said once, when a second voice made them worth telling
-    a.current.name_voice(2, "Julie")
+    session.name_voice(2, "Julie")
     assert "Julie" in m.participants and m.voices == {"2": "Julie"}
-    assert a.current.speaker(m.segments[1]) == "Julie"
+    assert session.speaker(m.segments[2]) == "Julie"
     with pytest.raises(KeyError):
-        a.current.name_voice(7, "Nobody")
+        session.name_voice(7, "Nobody")
     await a.end_meeting("manual")
+    # the whole meeting heard: "Bonjour" was Julie's too, and the name stayed with her voice
+    assert [s.voice for s in m.segments] == [1, 2, 2, 1, None, None] and m.voices == {"2": "Julie"}
 
 
 async def test_without_the_model_nothing_changes(cfg: Config) -> None:
@@ -212,7 +270,7 @@ def _wav(path: Path) -> np.ndarray:
 
 def test_the_real_model_tells_real_people_apart() -> None:
     """With ``VOICESTREAM_VOICE_TEST_DIR``: a folder holding the model and sherpa-onnx's speaker test recordings
-    (github.com/csukuangfj/sr-data, under ``sr-data/``): seven people, cut into 1.5–4 s lines, mixed up."""
+    (github.com/csukuangfj/sr-data, under ``sr-data/``): seven people, cut into 1.5–4 s lines every 1.5 s, mixed up."""
     root = os.environ.get("VOICESTREAM_VOICE_TEST_DIR")
     if not root:
         pytest.skip("set VOICESTREAM_VOICE_TEST_DIR to run the voice model on real recordings")
@@ -226,12 +284,16 @@ def test_the_real_model_tells_real_people_apart() -> None:
     lines = []
     for p in sorted(Path(root, "sr-data").rglob("*.wav")):
         audio = _wav(p)
-        for i in range(0, audio.size - 32000, 48000):
+        for i in range(0, audio.size - 32000, 24000):  # every 1.5 s: each person has at least SMALL_VOICE_S
             lines.append((who(p), audio[i : i + int(rng.uniform(1.5, 4) * 16000)]))
     rng.shuffle(lines)
     c = voices.VoiceClusters()
-    found: dict[int | None, list[str]] = {}
-    for k, (person, audio) in enumerate(lines):
-        found.setdefault(c.assign(emb.embed(audio), k * 10.0, k * 10.0 + 2), []).append(person)
+    for k, (_, audio) in enumerate(lines):
+        c.assign(emb.embed(audio), k * 10.0, k * 10.0 + 2)
+    assert len(c.voices) <= 7  # live, never more voices than people: a new one needs two lines that agree
+    done = c.consolidate()  # the meeting heard whole: every line placed again
+    found: dict[int, list[str]] = {}
+    for k, (person, _) in enumerate(lines):
+        found.setdefault(done.lines[k * 10.0], []).append(person)
     wrong = sum(len(ps) - max(ps.count(x) for x in ps) for ps in found.values())
-    assert len({p for p, _ in lines}) == 7 and 7 <= len(c.voices) <= 8 and wrong == 0, found
+    assert len({p for p, _ in lines}) == 7 and len(found) == 7 and wrong == 0, found

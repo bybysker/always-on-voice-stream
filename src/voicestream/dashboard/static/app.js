@@ -1606,12 +1606,13 @@ function buildLive() {
   LV.clock = h('div', { class: 'rec-clock', id: 'rec-clock' }, h('span', { class: 'rec-dot', 'aria-hidden': 'true' }), LV.clockTime);
   LV.controls = h('div', { class: 'live-actions', id: 'meeting-controls' });
   LV.people = new PeopleLine('live', livePeopleSend, (people) => setLivePeople(people));
+  LV.classSlot = h('div', { class: 'live-class', id: 'live-class-slot' });  // which client: say it while it is on
   const head = LV.head = h('div', { class: 'live-head' },
     h('div', { class: 'title' }, LV.title,
       h('div', { class: 'sub' }, LV.elapsed, LV.elapsedSep, LV.subText, LV.pausedPill, LV.mutedPill), LV.meterSlot),
     h('div', { class: 'live-side' }, LV.clock, LV.controls, LV.end),
     // after the meeting's controls, which the keyboard reaches first from its title
-    LV.people.el);
+    LV.people.el, LV.classSlot);
 
   LV.transcript = h('div', { class: 'scroll transcript', id: 'transcript', role: 'log', 'aria-label': t('live.transcript'), tabindex: '0' });
   LV.tEmpty = h('p', { class: 'empty-line' }, t('live.nothing_yet'));
@@ -1648,7 +1649,39 @@ function buildLive() {
   LV.voices.setItems(S.live.items.values());  // and its legend, once
   LV.tEmpty.hidden = S.live.segs.length > 0;
   LV.people.set(S.live.people || {}, false);
+  renderLiveClass();
   renderPartials();
+}
+
+/** Live's "Kind" line: the meeting in progress classified by you (a client, and which one), as on its page;
+ *  the wrap-up keeps it. Built like the meeting page's (classLine), with its own ids and its own redraw. */
+function liveClassD() {
+  const L = S.live;
+  const id = L.meeting && L.meeting.id;
+  if (!L.classD || L.classD.meetingId !== id) {
+    L.classD = { live: true, idp: 'live-class', meetingId: id, classEditing: false, editing: new Set(), redraw: renderLiveClass,
+      onSaved: (res) => { L.classification = res.classification; L.crm = res.crm || []; } };
+  }
+  const D = L.classD;
+  D.folder = L.meeting && L.meeting.folder;
+  D.data = { meeting: { classification: L.classification || null, ended_at: null }, crm: L.crm || [] };
+  return D;
+}
+
+function renderLiveClass() {
+  if (!LV.classSlot) return;
+  const L = S.live;
+  if (!L.meeting || !L.meeting.folder) return fill(LV.classSlot);
+  fill(LV.classSlot, classLine(liveClassD(), L.phase !== 'live') || '');
+}
+
+/** The live meeting's classification changed (saved here, in another window, or read from the state):
+ *  shown again, unless you are editing it. */
+function setLiveClass(classification, crm) {
+  const L = S.live;
+  L.classification = classification || null;
+  if (crm !== undefined) L.crm = crm;
+  if (!(L.classD && L.classD.classEditing)) renderLiveClass();
 }
 
 /** Only Live's view on show is in the page (the other keeps following the meeting meanwhile), and only
@@ -2233,6 +2266,7 @@ function applyLiveState(st) {
     else if (L.phase !== 'ending') L.phase = 'live';
     L.meeting.title = m.title || L.meeting.title;
     setLivePeople(m);
+    setLiveClass(m.classification);
     S.live.vc = S.live.vc || voiceCtx({});
     S.live.vc.names = { ...(m.voices || {}) };
     const timeline = [
@@ -2277,6 +2311,9 @@ function startMeeting(m) {
   L.segById = new Map();
   L.vc = voiceCtx({});
   L.people = null;
+  L.classification = null;
+  L.crm = null;
+  L.classD = null;
   for (const set of [L.seen, L.partials, L.editing, L.expanded]) set.clear();
   liveBoard().clear();
   LV.voices.clear();
@@ -2286,6 +2323,7 @@ function startMeeting(m) {
   LV.tEmpty.hidden = false;
   L.follow = true;
   LV.jump.hidden = true;
+  renderLiveClass();
 }
 
 function liveEvent(type, d, ev) {
@@ -2305,6 +2343,8 @@ function liveEvent(type, d, ev) {
       return setLivePeople(d);
     case 'meeting.voices':
       return setLiveVoices(d.voices);
+    case 'meeting.classified':
+      return setLiveClass(d.classification, d.crm || null);
     case 'meeting.ending':
       L.phase = 'ending';
       break;
@@ -2965,62 +3005,146 @@ function crmStatus(D) {
     const tool = sinkLabel(x.sink);
     if (x.sent) return h('span', { class: 'class-crm ok' }, icon('check'), t('class.crm_sent', { tool }));
     if (!isBusiness(c)) return null;
+    // sent, but nothing in it to file the meeting on: say why, not only in the log
+    if (x.notice) return h('span', { class: 'class-crm warn', id: classId(D, 'notice') }, icon('alert'),
+      t('class.notice.' + x.notice.code, { tool, company: x.notice.company || c.company || '' }));
     if (x.files) return h('span', { class: 'class-crm' }, m.ended_at ? t('class.crm_push', { tool }) : t('class.crm_end', { tool }));
     return h('span', { class: 'class-crm warn' }, c.by_you ? t('class.crm_kind', { tool, kind: t('class.kind.' + c.kind) }) : t('class.crm_unsure', { tool }));
   }).filter(Boolean);
 }
 
+/** The ids of a "Kind" line: ``class-…`` on a meeting's page, ``live-class-…`` on Live (both can be in the page). */
+const classId = (D, part) => (D.idp || 'class') + '-' + part;
+
+/** The company field of the "Kind" editor: what you type, and your CRM's companies that match it to pick
+ *  from (the record you pick goes with the meeting: no lookup by name, no "isn't in Twenty"). */
+function companyPicker(D, c) {
+  const listId = classId(D, 'companies');
+  const input = h('input', { id: classId(D, 'company'), class: 'person-in', value: (c && c.company) || '', maxlength: 160,
+    placeholder: t('class.company_ph'), 'aria-label': t('class.company'), autocomplete: 'off', spellcheck: 'false',
+    role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': listId });
+  const list = h('ul', { class: 'class-companies', id: listId, role: 'listbox', 'aria-label': t('class.company'), hidden: true });
+  const hint = h('span', { class: 'class-crm', id: classId(D, 'ref'), 'aria-live': 'polite' });
+  let ref = (c && c.company_ref) || '', picked = ref ? input.value : '', options = [], active = -1, tool = '', asked = '', seq = 0;
+  const linked = () => Boolean(ref) && input.value.trim() === picked.trim();
+  const sayHint = () => { fill(hint, ...(linked() ? [icon('check'), t('class.linked', { tool: tool || sinkLabel('twenty') })] : [])); };
+  const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); active = -1; };
+  const choose = (o) => { input.value = o.name; ref = o.ref; picked = o.name; close(); sayHint(); input.focus(); };
+  const draw = () => {
+    const items = options.map((o, i) => {
+      const li = h('li', { role: 'option', id: listId + '-' + i, class: 'class-company' + (i === active ? ' active' : ''),
+        'aria-selected': i === active ? 'true' : 'false' }, h('span', {}, o.name), o.detail ? h('small', {}, o.detail) : null);
+      li.addEventListener('mousedown', (e) => e.preventDefault());  // keeps the focus (and the typing) in the field
+      li.addEventListener('click', () => choose(o));
+      return li;
+    });
+    if (!options.length && asked && tool) items.push(h('li', { class: 'class-company none', role: 'presentation' }, t('class.none_found', { q: asked, tool })));
+    fill(list, ...items);
+    list.hidden = !items.length;
+    input.setAttribute('aria-expanded', items.length && options.length ? 'true' : 'false');
+    if (active >= 0) input.setAttribute('aria-activedescendant', listId + '-' + active);
+    else input.removeAttribute('aria-activedescendant');
+  };
+  const search = debounce(async () => {
+    const q = input.value.trim();
+    const mine = ++seq;
+    if (q.length < 2) { options = []; asked = ''; return draw(); }
+    let r;
+    try { r = await api('GET', '/api/crm/companies?q=' + encodeURIComponent(q)); } catch (_) { return; }  // the name typed still goes
+    if (mine !== seq || document.activeElement !== input) return;
+    options = r.companies || [];
+    tool = r.sink ? sinkLabel(r.sink) : '';
+    asked = q;
+    active = -1;
+    draw();
+  }, 250);
+  input.addEventListener('input', () => { sayHint(); search(); });
+  input.addEventListener('keydown', (e) => {
+    if (list.hidden || !options.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (e.key === 'ArrowDown') active = active + 1 >= options.length ? 0 : active + 1;
+      else active = active <= 0 ? options.length - 1 : active - 1;
+      draw();
+    } else if (e.key === 'Enter' && active >= 0) {
+      e.preventDefault();
+      choose(options[active]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();  // closes the list, not the editor
+      close();
+    }
+  });
+  input.addEventListener('blur', () => close());
+  sayHint();
+  return {
+    el: h('div', { class: 'class-picker' }, input, list), hint, input,
+    value: () => ({ company: input.value.trim(), company_ref: linked() ? ref : '' }),
+  };
+}
+
 /** Who the meeting was with, for your CRM: Claude's reading (or yours), where it goes, and a way to
- *  correct it. A meeting not classified yet (recording, or from before) can be classified by hand. */
+ *  correct it. A meeting not classified yet (recording, or from before) can be classified by hand. On Live
+ *  (``D.live``) it is always there: say which client the meeting is with while it is on. */
 function classLine(D, readOnly) {
   const m = D.data.meeting, c = m.classification;
-  if (!c && !(D.data.crm || []).length) return null;
-  const label = h('span', { class: 'people-label', id: 'class-h' }, t('class.label'));
+  if (!c && !(D.data.crm || []).length && !D.live) return null;
+  const label = h('span', { class: 'people-label', id: classId(D, 'h') }, t('class.label'));
   if (D.classEditing && !readOnly) {
-    const kind = h('select', { id: 'class-kind', 'aria-label': t('class.kind_label') },
+    const kind = h('select', { id: classId(D, 'kind'), 'aria-label': t('class.kind_label') },
       MEETING_KINDS.map((k) => h('option', { value: k, selected: (c ? c.kind : 'client') === k || null }, t('class.kind.' + k))));
-    const company = h('input', { id: 'class-company', class: 'person-in', value: (c && c.company) || '', maxlength: 160,
-      placeholder: t('class.company_ph'), 'aria-label': t('class.company'), autocomplete: 'off', spellcheck: 'false' });
-    const sync = () => { company.hidden = !['client', 'prospect'].includes(kind.value); };
+    const picker = companyPicker(D, c);
+    const sync = () => { picker.el.hidden = picker.hint.hidden = !['client', 'prospect'].includes(kind.value); };
     kind.addEventListener('change', sync);
     sync();
-    const form = h('form', { class: 'entry person-add class-form', id: 'class-form', autocomplete: 'off' }, kind, company,
-      h('button', { type: 'submit', class: 'btn small', id: 'class-save' }, t('class.save')),
-      h('button', { type: 'button', class: 'btn ghost small icon-only', id: 'class-cancel', 'aria-label': t('common.cancel'),
-        title: t('common.cancel'), onclick: () => closeClassEditor(D) }, icon('x')));
-    form.addEventListener('submit', (e) => { e.preventDefault(); saveClass(D, kind.value, company.hidden ? '' : company.value.trim(), e.submitter); });
+    const form = h('form', { class: 'entry person-add class-form', id: classId(D, 'form'), autocomplete: 'off' }, kind, picker.el,
+      h('button', { type: 'submit', class: 'btn small', id: classId(D, 'save') }, t('class.save')),
+      h('button', { type: 'button', class: 'btn ghost small icon-only', id: classId(D, 'cancel'), 'aria-label': t('common.cancel'),
+        title: t('common.cancel'), onclick: () => closeClassEditor(D) }, icon('x')), picker.hint);
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = picker.el.hidden ? { company: '', company_ref: '' } : picker.value();
+      saveClass(D, kind.value, v.company, e.submitter, v.company_ref);
+    });
     form.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeClassEditor(D); } });
-    return h('div', { class: 'people-line class-line', id: 'class-line', role: 'group', 'aria-labelledby': 'class-h' }, label, form);
+    return h('div', { class: 'people-line class-line', id: classId(D, 'line'), role: 'group', 'aria-labelledby': classId(D, 'h') }, label, form);
   }
   const unsure = c && isBusiness(c) && !c.by_you && (D.data.crm || []).some((x) => !x.files && !x.sent);
-  return h('div', { class: 'people-line class-line', id: 'class-line', role: 'group', 'aria-labelledby': 'class-h' }, label,
-    c ? h('span', { class: 'pill class-chip ' + c.kind + (unsure ? ' warn' : ''), id: 'class-text', title: c.reason || null },
+  return h('div', { class: 'people-line class-line', id: classId(D, 'line'), role: 'group', 'aria-labelledby': classId(D, 'h') }, label,
+    c ? h('span', { class: 'pill class-chip ' + c.kind + (unsure ? ' warn' : ''), id: classId(D, 'text'),
+      title: (c.company_ref && isBusiness(c) ? t('class.linked', { tool: sinkLabel('twenty') }) : c.reason) || null },
       classText(c), c.by_you ? h('span', { class: 'probably' }, t('class.by_you')) : null)
-      : h('span', { class: 'muted', id: 'class-text' }, t('class.unset')),
+      : h('span', { class: 'muted', id: classId(D, 'text') }, t(D.live ? 'class.unset_live' : 'class.unset')),
     ...crmStatus(D),
-    !readOnly && btn(c ? t('class.change') : t('class.set'), { cls: 'ghost small', id: 'class-change', onclick: () => openClassEditor(D) }, 'edit'));
+    !readOnly && btn(c ? t('class.change') : t('class.set'), { cls: 'ghost small', id: classId(D, 'change'), onclick: () => openClassEditor(D) }, 'edit'));
+}
+
+function redrawClass(D) {
+  if (D.redraw) D.redraw();
+  else drawDetail();
 }
 
 function openClassEditor(D) {
   D.classEditing = true;
   D.editing.add('class');
-  drawDetail();
-  const el = $('class-kind');
+  redrawClass(D);
+  const el = $(classId(D, 'kind'));
   if (el) el.focus();
 }
 
 function closeClassEditor(D, focus = true) {
   D.classEditing = false;
   D.editing.delete('class');
-  drawDetail();
-  if (focus && $('class-change')) $('class-change').focus();
+  redrawClass(D);
+  if (focus && $(classId(D, 'change'))) $(classId(D, 'change')).focus();
 }
 
-async function saveClass(D, kind, company, button) {
-  const res = await act(button, () => api('POST', `/api/meetings/${enc(D.folder)}/classification`, { kind, company }));
-  if (!res || S.detail !== D) return;
+async function saveClass(D, kind, company, button, company_ref = '') {
+  const res = await act(button, () => api('POST', `/api/meetings/${enc(D.folder)}/classification`, { kind, company, company_ref }));
+  if (!res || (!D.live && S.detail !== D)) return;
   D.data.meeting.classification = res.classification;
   D.data.crm = res.crm || [];
+  if (D.onSaved) D.onSaved(res);
   closeClassEditor(D);
   const waiting = (res.crm || []).filter((x) => x.files && !x.sent).map((x) => sinkLabel(x.sink));
   if (waiting.length && D.data.meeting.ended_at) {
@@ -6765,6 +6889,11 @@ const STRINGS = {
     'class.crm_end': 'Goes to {tool} when the meeting ends',
     'class.crm_unsure': 'Claude isn’t sure: check it, then “Send to my tools” sends it to {tool}',
     'class.crm_kind': '{tool} doesn’t take {kind} meetings',
+    'class.notice.company_not_found': 'Not filed in {tool}: “{company}” isn’t there. Pick it with Change',
+    'class.notice.company_ambiguous': 'Not filed in {tool}: several companies are called “{company}”. Pick the right one with Change',
+    'class.notice.no_company': 'Not filed in {tool}: no company or person it knows. Name the company with Change',
+    'class.linked': 'Linked to its {tool} record', 'class.none_found': 'No “{q}” in {tool}: kept as you typed it',
+    'class.unset_live': 'which client? say it now, the notes and the CRM will follow',
     'tool.promethee.name': 'Promethee', 'tool.promethee.desc': 'Your to-do list in Promethee, through its MCP server, once you validate it.',
     'tool.shortcuts.name': 'Shortcuts (Promethee…)', 'tool.shortcuts.desc': 'Send each to-do to a shortcut.',
     'tool.command.name': 'Command or app link', 'tool.command.desc': 'For apps with a command line or a link.',
@@ -7455,6 +7584,11 @@ const STRINGS = {
     'class.crm_end': 'Ira dans {tool} à la fin de la réunion',
     'class.crm_unsure': 'Claude n’en est pas sûr : vérifiez, puis « Envoyer vers mes outils » la transmet à {tool}',
     'class.crm_kind': '{tool} ne prend pas les réunions « {kind} »',
+    'class.notice.company_not_found': 'Pas classée dans {tool} : « {company} » n’y est pas. Choisissez-la avec Modifier',
+    'class.notice.company_ambiguous': 'Pas classée dans {tool} : plusieurs sociétés s’appellent « {company} ». Choisissez la bonne avec Modifier',
+    'class.notice.no_company': 'Pas classée dans {tool} : aucune société ni personne qu’il connaît. Indiquez la société avec Modifier',
+    'class.linked': 'Liée à sa fiche {tool}', 'class.none_found': 'Aucune « {q} » dans {tool} : gardée telle que tapée',
+    'class.unset_live': 'quel client ? dites-le maintenant, les notes et le CRM suivront',
     'tool.promethee.name': 'Promethee', 'tool.promethee.desc': 'Votre liste de tâches dans Promethee, via son serveur MCP, une fois validée.',
     'tool.shortcuts.name': 'Raccourcis (Promethee…)', 'tool.shortcuts.desc': 'Envoyer chaque tâche à un raccourci.',
     'tool.command.name': 'Commande ou lien d’app', 'tool.command.desc': 'Pour les apps qui ont une ligne de commande ou un lien.',

@@ -214,7 +214,8 @@ def keep_yours(previous: Classification | None, new: Classification) -> Classifi
         contacts = previous.contacts  # the people Claude found work somewhere else than where you said
     business = previous.kind in ("client", "prospect")
     return new.model_copy(update={
-        "kind": previous.kind, "company": previous.company, "confidence": 1.0, "by_you": True,
+        "kind": previous.kind, "company": previous.company, "company_ref": previous.company_ref,
+        "confidence": 1.0, "by_you": True,
         "contacts": contacts if business else [],
         **({} if business else {"step": "none", "proposal_item": "", "followup_items": []}),
     })

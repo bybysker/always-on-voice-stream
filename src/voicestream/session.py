@@ -243,6 +243,36 @@ class MeetingSession:
             self.save_soon()
         return changed
 
+    def consolidate_voices(self) -> bool:
+        """The meeting's voices once more, from all its lines at once (:meth:`voices.VoiceClusters.consolidate`),
+        before its notes are written: one person heard as several voices becomes one, a person the live pass
+        missed gets their voice, and the voices are numbered in order of appearance. Names follow their voice.
+        Returns whether anything changed."""
+        clusters = self.voice_clusters
+        if not clusters.lines:
+            return False
+        named = {int(k): v for k, v in self.meeting.voices.items() if k.isdigit()}
+        done = clusters.consolidate({k: v for k, v in named.items() if str(k) in self.meeting.voices_named_by_you})
+        by_start = {round(max(0.0, t - self.t0), 3): v for t, v in done.lines.items()}
+        changed = False
+        for i, seg in enumerate(self.meeting.segments):
+            if seg.voice is None:
+                continue
+            new = by_start.get(round(seg.t_start, 3), done.voices.get(seg.voice, seg.voice))
+            if new != seg.voice:
+                self.meeting.segments[i] = seg.model_copy(update={"voice": new})
+                changed = True
+        if changed:
+            names: dict[str, str] = {}
+            for old, name in named.items():
+                names.setdefault(str(done.voices.get(old, old)), name)
+            self.meeting.voices = names
+            self.meeting.voices_named_by_you = list(dict.fromkeys(
+                str(done.voices.get(int(k), int(k))) for k in self.meeting.voices_named_by_you if k.isdigit()))
+            log.info("voices: %d voice(s) after the whole meeting was heard",
+                     len({s.voice for s in self.meeting.segments if s.voice is not None}))
+        return changed
+
     def publish_voices(self) -> None:
         self.app.bus.publish("meeting.voices", meeting_id=self.meeting.id, voices=dict(self.meeting.voices),
                              labels={str(k): v for k, v in (voice_labels(self.meeting) or {}).items()})
@@ -337,6 +367,9 @@ class MeetingSession:
             self.meeting.short_clip = True
             log.info("only %.0fs of speech in %d line(s): kept as a short clip, no summary and no notes sent",
                      self.meeting.speech_seconds(), len(self.meeting.segments))
+        voices_changed = self.consolidate_voices()
+        if voices_changed:
+            self.publish_voices()
         try:
             summarized, notes = await self.app.unless_forced(
                 summarize(
@@ -357,7 +390,7 @@ class MeetingSession:
             notes = rerender(self.meeting, cfg.user_name)  # the agents' files moved with the folder
         self._save_notes(notes)
         known_people.remember_meeting(cfg.data_path, self.meeting, cfg.user_name)
-        if other_side(self.meeting) or voice_labels(self.meeting):
+        if other_side(self.meeting) or voice_labels(self.meeting) or voices_changed:
             write_transcript_md(self.store.dir, self.meeting, self.speaker)
         if self.meeting.voices:
             self.publish_voices()  # names Claude found at the wrap-up

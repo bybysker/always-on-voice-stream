@@ -324,13 +324,18 @@ The next time someone speaks, a new meeting starts. Pass `--once` for a single m
 5. **Who said what on the call.** Everyone else arrives mixed on the computer's audio. A small
    speaker-recognition model (WeSpeaker ResNet34, 26 MB, downloaded once, run on your computer with
    ONNX Runtime) turns each of their lines into a voice fingerprint, and lines with matching voices
-   become `Speaker 1`, `Speaker 2`… Click a speaker in the transcript to say who it is: every line of
-   that voice takes the name, in the transcript, the notes and what Claude reads. At the end, Claude
-   names the voices the conversation makes clear (someone answering right after you said "Julie, tu
+   become `Speaker 1`, `Speaker 2`… One person is the starting assumption: a second voice appears
+   only once two clear lines of it agree, and when the meeting ends every line is placed again from
+   the whole meeting, so one person heard as two voices becomes one, someone heard only briefly (under
+   6 seconds in all) joins the main voice, and the voices are numbered in order of appearance. Click
+   a speaker in the transcript to say who it is: every line of that voice takes the name, in the
+   transcript, the notes and what Claude reads. At the end, Claude names the voices the conversation
+   makes clear (someone answering right after you said "Julie, tu
    peux…?"), never one you named. With a single voice on the call nothing changes: its lines carry
    the other person's name, as before. Tested on real recordings of seven people cut into short
-   lines: every line on the right voice at normal call quality, 97 % at telephone quality. One person
-   now and then splits into two voices (give both the same name);
+   lines, at normal call quality and at telephone quality with noise: one person speaking always ends
+   as one voice, the seven people as seven voices with every line on the right one (one line in 54 at
+   telephone quality). Voices you named stay as you named them;
    people talking over each other go to whoever is loudest. Turn it off with
    `capture.system.voices = false` (Settings → Audio).
 6. **Live extraction.** About every 90 seconds of conversation, Claude Haiku 5.5 reads the new
@@ -537,7 +542,17 @@ Internal, partner and personal meetings never reach it, because voicestream reco
 Each meeting page shows its kind under "With" (**Prospect · GAIA · discovery**), and the
 Meetings list puts a chip on client meetings; search finds them by company. **Change** corrects
 the kind or the company: what you set is kept when the notes are rewritten, and goes to Twenty with
-the next **Send to my tools**.
+the next **Send to my tools**. Typing the company lists Twenty's companies that match (case and
+accents ignored): pick one and the meeting is linked to that record, so no name lookup can miss it
+or pick the wrong one. A name you type without picking is looked up by name, as Claude's is.
+
+The same **Kind** line is on Live while a meeting is on: say which client it is with as it happens, and
+the wrap-up keeps it. A meeting from before (or one Claude didn't classify) is filed the same way:
+**Classify**, pick the company, then **Send to my tools**.
+
+When Twenty files nothing for a client meeting (the company isn't there and creating records is off,
+or two companies have that name), its page says so in orange, with the company it looked for, until a
+push files it.
 
 What reaches Twenty for a client or prospect meeting:
 

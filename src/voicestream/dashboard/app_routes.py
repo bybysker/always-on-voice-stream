@@ -191,6 +191,8 @@ class ClassificationEdit(_Body):
 
     kind: Literal["client", "prospect", "partner", "internal", "other"]
     company: Annotated[str, Field(max_length=160, pattern=r"^[^\x00-\x1f\x7f]*$")] = ""
+    company_ref: Annotated[str, Field(max_length=200, pattern=r"^[A-Za-z0-9:/_-]*$")] = ""
+    """The CRM record picked in the client picker (``twenty:companies/<id>``); '' for a name typed."""
 
 
 class VoiceName(_Body):
@@ -268,6 +270,7 @@ class AppApi:
             Route("/app", self.page, methods=["GET"]),
             *(Route(path, self.asset, methods=["GET"]) for path in ASSETS),
             Route("/api/app", self.app_state, methods=["GET"]),
+            Route("/api/crm/companies", self.crm_companies, methods=["GET"]),
             Route("/api/listen/{action}", self.listen, methods=["POST"]),
             *(Route(f"/api/meeting/{name}", self.meeting_action, methods=["POST"]) for name in MEETING_ACTIONS),
             *(Route(f"/api/{name}", self.answer, methods=["POST"]) for name in ANSWERS),
@@ -570,7 +573,18 @@ class AppApi:
     async def classify(self, request: Request) -> JSONResponse:
         """A meeting's kind corrected (client, prospect…): the meeting page's "Client meeting · GAIA" line."""
         body = await _parse(request, ClassificationEdit)
-        return JSONResponse(self.host.meetings.classify(request.path_params["folder"], body.kind, body.company))
+        return JSONResponse(self.host.meetings.classify(request.path_params["folder"], body.kind, body.company,
+                                                        body.company_ref))
+
+    async def crm_companies(self, request: Request) -> JSONResponse:
+        """The client picker's suggestions: your CRM's companies whose name contains ``q``."""
+        query = " ".join(request.query_params.get("q", "").split())[:80]
+        if len(query) < 2:
+            return JSONResponse({"sink": None, "companies": []})
+        try:
+            return JSONResponse(await self.host.meetings.crm_companies(query))
+        except SinkError as exc:  # suggestions only: the name typed still goes, the picker shows none
+            return JSONResponse({"sink": None, "companies": [], "error": str(exc)})
 
     async def name_voice(self, request: Request) -> JSONResponse:
         """A voice on the meeting audio named: the transcript's "Speaker 2" chip, on Live and on a meeting page."""

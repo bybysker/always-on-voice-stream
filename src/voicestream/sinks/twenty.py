@@ -65,7 +65,7 @@ import httpx
 from pydantic import field_validator
 
 from ..config import Config
-from ..models import Classification, ClientContact, Item, ItemStatus, Meeting
+from ..models import Classification, ClientContact, CrmNotice, Item, ItemStatus, Meeting
 from .base import Sink, SinkConfig, SinkError, env_secret, item_markdown
 from .http import HttpSinkMixin
 
@@ -136,6 +136,8 @@ class Filed:
     """Folded contact name → person record."""
     deal: dict[str, Any] | None = None
     stage_label: str = ""
+    notice: CrmNotice | None = None
+    """Why nothing was found to file the meeting on, for its page."""
 
     def empty(self) -> bool:
         return self.company is None and not self.people and self.deal is None
@@ -343,7 +345,10 @@ class TwentySink(HttpSinkMixin, Sink):
                 return done
             filed = Filed()
             create = self.cfg.create_records
-            company, sure = (await self._company(c.company)) if c.company else (None, False)
+            company = await self._picked(c.company_ref) if c.company_ref else None
+            sure = company is not None
+            if company is None:
+                company, sure = (await self._company(c.company)) if c.company else (None, False)
             if company is None and sure and create:
                 company = await self._create("companies", "company", {"name": c.company})
                 log.info("twenty: created the company %s", c.company)
@@ -364,8 +369,51 @@ class TwentySink(HttpSinkMixin, Sink):
                     filed.company = {"id": ids.pop()}
             if filed.company is not None:
                 await self._deal(meeting, c, filed)
+            elif not filed.people:
+                code = "no_company" if not c.company else "company_not_found" if sure else "company_ambiguous"
+                filed.notice = CrmNotice(code=code, company=c.company)  # type: ignore[arg-type]
             self._filed[key] = filed
             return filed
+
+    async def _picked(self, ref: str) -> dict[str, Any] | None:
+        """The company you picked in the app (``twenty:companies/<id>``); ``None`` if it is gone from Twenty."""
+        try:
+            rid = record_id(ref, "companies")
+        except SinkError:
+            return None  # not a Twenty company: looked up by name instead
+        try:
+            body = await self._api("GET", f"/rest/companies/{rid}")
+        except TwentyError as exc:
+            if exc.status != 404:
+                raise
+            log.info("twenty: the company you picked (%s) is gone; looking it up by name", ref)
+            return None
+        record = (body.get("data") or {}).get("company")
+        return record if isinstance(record, dict) and record.get("id") else None
+
+    async def search_companies(self, query: str) -> list[dict[str, str]]:
+        """Twenty's companies whose name contains ``query`` (case and accents ignored, as when filing)."""
+        words = sorted(fold(query).split(), key=len, reverse=True)
+        if not words:
+            return []
+        key, word = fold(query), _word_in(query, words[0])
+        found: dict[str, dict[str, Any]] = {}
+        # both searches every time: the one as typed finds "Agence Gaia", the open one "GAÏA" too
+        for filter_ in (_any_ilike("name", word), _open_ilike("name", word)):
+            if filter_ is None:
+                continue
+            hits, _ = await self._find("companies", filter_)
+            for r in hits:
+                if r.get("id") and all(w in fold(str(r.get("name") or "")) for w in words):
+                    found[str(r["id"])] = r
+        out = []
+        for r in sorted(found.values(), key=lambda r: (not fold(str(r.get("name") or "")).startswith(key),
+                                                       str(r.get("name") or "").lower())):
+            domain = r.get("domainName")
+            detail = (domain.get("primaryLinkUrl") if isinstance(domain, dict) else domain) or ""
+            out.append({"ref": f"{REF_PREFIX}companies/{r['id']}", "name": str(r.get("name") or ""),
+                        "detail": str(detail).removeprefix("https://").removeprefix("http://").rstrip("/")})
+        return out[:8]
 
     async def _deal(self, meeting: Meeting, c: Classification, filed: Filed) -> None:
         assert filed.company is not None
@@ -539,7 +587,10 @@ class TwentySink(HttpSinkMixin, Sink):
             return previous
         if filed.empty():
             log.info("twenty: meeting %s names no company or person Twenty has or could create; not filing it", meeting.id)
+            if filed.notice is not None:
+                meeting.crm_notices[self.name] = filed.notice
             return None
+        meeting.crm_notices.pop(self.name, None)
         note = await self._create("notes", "note", data)
         await self._link("noteTargets", "noteId", note["id"], filed, list(filed.people.values()))
         return f"{REF_PREFIX}notes/{note['id']}"

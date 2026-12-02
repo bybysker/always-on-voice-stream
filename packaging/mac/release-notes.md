@@ -1,4 +1,4 @@
-<!-- release notes for 0.6.1 -->
+<!-- release notes for 0.7.0 -->
 <!-- The top of every GitHub release page (mac-app.yml adds the list of changes below it). The line above
      names the version they are for: the release workflow refuses another (packaging/release.py), so update
      both before you release. "New in this version" is what the app's update banner shows (1500 characters). -->
@@ -13,13 +13,15 @@ or 11. You need a Claude API key
 
 ### New in this version
 
-- **Your notes and follow-up email are back.** Since 0.5.0, a meeting could end with basic notes
-  and no follow-up email: a prompt for each of your to-dos made the end-of-meeting request to
-  Claude much longer, long enough to fail. The to-do prompts now come in a second request, after the
-  notes: if it fails, only the prompts are missing, never the notes or the email. Long answers also
-  get the time they need instead of a fixed 90 seconds.
-- **Meetings that got basic notes:** open each one and click **Rewrite notes**. Claude writes them
-  again from the transcript, with the follow-up email.
+- **One person stays one voice.** Someone alone on a call no longer turns into Speaker 2 and
+  Speaker 3: a new voice needs two clear lines to appear, and the whole meeting is heard again when
+  it ends. On real recordings, one person speaking now always ends as one voice.
+- **Pick your client from Twenty.** In a meeting's Kind line, typing the company lists your Twenty
+  companies: pick one and the meeting is linked to that record, so no name can be missed.
+- **Say the client during the meeting.** Live has the same Kind line: client or prospect, and which
+  one, while it is on. The notes and Twenty follow.
+- **See why a meeting isn't in Twenty.** When Twenty files nothing (the company isn't there, or two
+  have that name), the meeting's page says so.
 
 ### Install
 
