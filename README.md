@@ -542,7 +542,17 @@ Internal, partner and personal meetings never reach it, because voicestream reco
 Each meeting page shows its kind under "With" (**Prospect · GAIA · discovery**), and the
 Meetings list puts a chip on client meetings; search finds them by company. **Change** corrects
 the kind or the company: what you set is kept when the notes are rewritten, and goes to Twenty with
-the next **Send to my tools**.
+the next **Send to my tools**. Typing the company lists Twenty's companies that match (case and
+accents ignored): pick one and the meeting is linked to that record, so no name lookup can miss it
+or pick the wrong one. A name you type without picking is looked up by name, as Claude's is.
+
+The same **Kind** line is on Live while a meeting is on: say which client it is with as it happens, and
+the wrap-up keeps it. A meeting from before (or one Claude didn't classify) is filed the same way:
+**Classify**, pick the company, then **Send to my tools**.
+
+When Twenty files nothing for a client meeting (the company isn't there and creating records is off,
+or two companies have that name), its page says so in orange, with the company it looked for, until a
+push files it.
 
 What reaches Twenty for a client or prospect meeting:
 

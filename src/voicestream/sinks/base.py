@@ -96,6 +96,11 @@ class Sink(ABC):
         """Validate credentials/config without side effects; return a short status line."""
         return "ok"
 
+    async def search_companies(self, query: str) -> list[dict[str, str]] | None:
+        """The companies this tool has whose name contains ``query`` (``{"ref", "name", "detail"}``, a few at
+        most), for the app's client picker; ``None`` when the tool keeps no companies."""
+        return None
+
     async def aclose(self) -> None:
         pass
 

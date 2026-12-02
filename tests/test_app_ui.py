@@ -943,6 +943,99 @@ def test_a_client_meeting_in_french(make_app: Callable[..., UIApp], open_page: C
     pg.click("#class-change")
     expect(pg.locator("#class-kind option")).to_have_text(["Rendez-vous client", "Prospect", "Partenaire", "Interne", "Autre"])
     p.shot("meeting-classification-fr")
+def _companies(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Twenty's companies, as the client picker sees them (the CRM itself is not reached)."""
+    from voicestream.sinks.twenty import TwentySink
+
+    asked: list[str] = []
+    known = [{"ref": "twenty:companies/7c3e0b4e-1f2a-4b3c-9d8e-0a1b2c3d4e5f", "name": "GAÏA", "detail": "gaia.fr"},
+             {"ref": "twenty:companies/0b9a8c7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d", "name": "Agence Gaia Sud", "detail": ""}]
+
+    async def search(self: TwentySink, query: str) -> list[dict[str, str]]:
+        asked.append(query)
+        return [c for c in known if "gai" in query.lower()]
+
+    monkeypatch.setattr(TwentySink, "search_companies", search)
+    return asked
+
+
+def test_the_client_is_picked_from_the_crm_and_a_meeting_not_filed_says_why(
+        make_app: Callable[..., UIApp], open_page: Callable[..., Page], monkeypatch: pytest.MonkeyPatch) -> None:
+    from playwright.sync_api import expect
+
+    from voicestream.models import CrmNotice
+    from voicestream.storage import atomic_write, load_meeting
+
+    asked = _companies(monkeypatch)
+    app = make_app(setup_done=True, meetings=True, config_extra=TWENTY, sinks=("twenty",))
+    _classify_on_disk(app, "Hiring plan", kind="prospect", confidence=0.9, company="Gaya", step="discovery", by_you=True)
+    folder = app.root / "data" / "sessions" / app.folder_of("Hiring plan")
+    meeting, _ = load_meeting(folder)
+    meeting.crm_notices["twenty"] = CrmNotice(code="company_not_found", company="Gaya")  # the last push found nothing
+    atomic_write(folder / "meeting.json", meeting.model_dump_json(indent=1))
+    p = open_page(app)
+    pg = p.page
+    pg.click("nav a[href='#/meetings']")
+    pg.locator(".mrow", has_text="Hiring plan").click()
+    expect(pg.locator("#class-notice")).to_have_text("Not filed in Twenty CRM: “Gaya” isn’t there. Pick it with Change")
+    p.shot("meeting-crm-not-filed")
+
+    pg.click("#class-change")
+    company = pg.locator("#class-company")
+    company.fill("")
+    company.type("gai")
+    options = pg.locator("#class-companies [role=option]")
+    expect(options).to_have_count(2)
+    expect(options.first).to_contain_text("GAÏA")
+    expect(options.first).to_contain_text("gaia.fr")
+    expect(company).to_have_attribute("aria-expanded", "true")
+    p.shot("meeting-client-picker")
+    company.press("ArrowDown")
+    expect(company).to_have_attribute("aria-activedescendant", "class-companies-0")
+    company.press("Enter")
+    expect(company).to_have_value("GAÏA")
+    expect(pg.locator("#class-ref")).to_have_text("Linked to its Twenty CRM record")
+    pg.click("#class-save")
+    expect(pg.locator("#class-text")).to_contain_text("Prospect · GAÏA")
+    expect(pg.locator("#class-notice")).to_have_count(0)  # said again by the next push only
+    saved, _ = load_meeting(folder)
+    assert saved.classification is not None and saved.classification.company_ref.startswith("twenty:companies/7c3e")
+    assert asked and all(q.lower().startswith("ga") for q in asked)
+
+    # a name typed after picking: no record of its own any more
+    pg.click("#class-change")
+    company.fill("GAÏA Studio")
+    expect(pg.locator("#class-ref")).to_have_text("")
+    pg.click("#class-save")
+    expect(pg.locator("#class-text")).to_contain_text("GAÏA Studio")
+    assert load_meeting(folder)[0].classification.company_ref == ""
+
+
+def test_the_client_is_said_on_live_while_the_meeting_is_on(
+        make_app: Callable[..., UIApp], open_page: Callable[..., Page], monkeypatch: pytest.MonkeyPatch) -> None:
+    from playwright.sync_api import expect
+
+    _companies(monkeypatch)
+    app = make_app(setup_done=True, meeting_start="manual", config_extra=TWENTY, sinks=("twenty",))
+    p = open_page(app, locale="fr-FR")
+    pg = p.page
+    pg.click("#live-start")
+    _wait_state(app, "listening")
+    line = pg.locator("#live-class-line")
+    expect(line).to_contain_text("quel client ?")
+    pg.click("#live-class-change")
+    pg.select_option("#live-class-kind", "client")
+    pg.locator("#live-class-company").type("gaia")
+    pg.locator("#live-class-companies [role=option]", has_text="Agence Gaia Sud").click()
+    expect(pg.locator("#live-class-ref")).to_have_text("Liée à sa fiche Twenty CRM")
+    pg.click("#live-class-save")
+    expect(pg.locator("#live-class-text")).to_contain_text("Rendez-vous client · Agence Gaia Sud")
+    expect(line).to_contain_text("Ira dans Twenty CRM à la fin de la réunion")
+    p.shot("live-client-fr")
+    c = app.host.assistant.current.meeting.classification
+    assert c is not None and c.by_you and c.company_ref.startswith("twenty:companies/0b9a")
+
+
 def test_the_summary_to_send_and_the_files_to_download(make_app: Callable[..., UIApp], open_page: Callable[..., Page]) -> None:
     """The Summary tab shows the PDF the people you met get (in the meeting's language, whatever the app's), lets you
     correct it and leave a to-do out; the PDF and the transcript download as a browser does."""

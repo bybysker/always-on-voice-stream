@@ -302,6 +302,9 @@ class Classification(BaseModel):
     confidence: float = 0.0
     company: str = ""
     """The client's or prospect's organization as named in the meeting ('' if it wasn't)."""
+    company_ref: str = ""
+    """The CRM record you picked for that company (``"twenty:companies/<id>"``): a CRM uses it as it is,
+    without looking the name up. ``''`` when you typed the name, or Claude found it."""
     contacts: list[ClientContact] = Field(default_factory=list)
     step: SalesStep = "none"
     proposal_item: str = ""
@@ -318,14 +321,25 @@ class Classification(BaseModel):
         """A meeting with a client or a prospect."""
         return self.kind in ("client", "prospect")
 
-    def set_by_you(self, kind: str, company: str) -> Classification:
+    def set_by_you(self, kind: str, company: str, company_ref: str = "") -> Classification:
         """This classification with the kind and company you gave (a spelling you fix keeps its contacts and
-        facts); any other kind than client or prospect has no company, contacts or deal facts."""
+        facts), and the CRM record you picked for it, if you did; any other kind than client or prospect has
+        no company, contacts or deal facts."""
         if kind not in ("client", "prospect"):
             return Classification(kind=kind, confidence=1.0, reason=self.reason, by_you=True)  # type: ignore[arg-type]
         facts = self.model_dump() if self.is_business else {}  # its contacts, step and to-dos
         return Classification(**{**facts, "kind": kind, "company": " ".join(company.split())[:160],
-                                 "confidence": 1.0, "by_you": True})
+                                 "company_ref": company_ref.strip()[:200], "confidence": 1.0, "by_you": True})
+
+
+CrmNoticeCode = Literal["no_company", "company_not_found", "company_ambiguous"]
+
+
+class CrmNotice(BaseModel):
+    """Why a CRM filed nothing for a client or prospect meeting, for its page to say (not only the log)."""
+
+    code: CrmNoticeCode
+    company: str = ""
 
 
 class Meeting(BaseModel):
@@ -359,6 +373,9 @@ class Meeting(BaseModel):
     """Ready-to-send recap for the other participants (sinks may create it as a draft)."""
     classification: Classification | None = None
     """Who the meeting was with, for your CRM (client, prospect…): set at the wrap-up, or by you."""
+    crm_notices: dict[str, CrmNotice] = Field(default_factory=dict)
+    """Per CRM (sink name): why the meeting is not filed there although it was sent (a company it doesn't
+    have, or two of that name). Cleared once it is filed."""
     recap: Recap | None = None
     """The summary to send them as a PDF; ``None``: written before it existed (or without Claude)."""
     template: str | None = None

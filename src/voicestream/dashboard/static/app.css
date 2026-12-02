@@ -455,6 +455,19 @@ main { flex: 1; outline: none; }
 .class-crm.warn { color: var(--warning); }
 .class-crm .icon { width: 14px; height: 14px; }
 form.class-form select { max-width: 100%; }
+/* the company field and the CRM's companies that match it, under it */
+.class-picker { position: relative; display: inline-block; min-width: 0; }
+.class-picker[hidden] { display: none; }
+.class-companies { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; min-width: 100%; max-width: 360px;
+  max-height: 260px; overflow-y: auto; margin: 0; padding: 4px; list-style: none; background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-control); box-shadow: var(--float-shadow); }
+.class-company { display: flex; flex-direction: column; gap: 1px; padding: 6px 8px; border-radius: var(--radius-chip);
+  cursor: pointer; font-size: var(--fs-body); color: var(--text); }
+.class-company small { color: var(--muted); font-size: var(--fs-small); }
+.class-company.active, .class-company:hover { background: var(--raised); }
+.class-company.none { cursor: default; color: var(--muted); font-size: var(--fs-small); }
+.class-company.none:hover { background: none; }
+.live-class:empty { display: none; }
 .person-chips { display: contents; list-style: none; }
 .person-chip {
   display: inline-flex; align-items: center; gap: 4px; min-height: 26px; max-width: 100%; padding: 0 2px 0 10px;

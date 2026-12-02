@@ -17,7 +17,7 @@ whichever speech-to-text backend runs.
     meeting ends ─▶ consolidate(): every line again against every voice; voices that are one person merged,
                     voices of a few seconds given to the nearest; numbered again in order of appearance
 
-One person is the starting assumption: a second voice needs clear and repeated evidence. Before 0.6.2 one odd
+One person is the starting assumption: a second voice needs clear and repeated evidence. Before 0.7.0 one odd
 line (a laugh, a noisy second, a network glitch) was enough to make "Speaker 2", and one person on a phone
 line could end up as three or four voices.
 
