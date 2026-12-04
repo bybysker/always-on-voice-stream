@@ -14,7 +14,17 @@ import httpx
 import pytest
 from anthropic import transform_schema
 
-from voicestream.brain.llm import ClaudeLLM, LLMError, LLMUnavailable, call_timeout, image_block, model_params, text_block
+from voicestream.brain.llm import (
+    ClaudeLLM,
+    LLMError,
+    LLMRejected,
+    LLMUnavailable,
+    api_message,
+    call_timeout,
+    image_block,
+    model_params,
+    text_block,
+)
 from voicestream.brain.schema import WireExtraction, WireSummary
 from voicestream.costs import TokenUsage
 
@@ -222,6 +232,76 @@ async def test_other_api_errors_are_transient(exc: Exception) -> None:
     with pytest.raises(LLMError) as info:
         await llm.complete(model="claude-haiku-5-5", system="S", content=[text_block("x")])
     assert not isinstance(info.value, LLMUnavailable)
+
+
+GRAMMAR_TOO_LARGE = (
+    "The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or "
+    "reduce the number of strict tools."
+)
+
+
+def _rejected(message: str, request_id: str = "req_011CheuxXEUmVAadr3kVuGTe") -> anthropic.BadRequestError:
+    response = httpx.Response(400, headers={"request-id": request_id},
+                              request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+    body = {"type": "error", "error": {"type": "invalid_request_error", "message": message}, "request_id": request_id}
+    return anthropic.BadRequestError(f"Error code: 400 - {body}", response=response, body=body)
+
+
+async def test_a_rejected_request_reads_plainly_and_is_logged_by_its_caller_only(caplog: pytest.LogCaptureFixture) -> None:
+    """0.7.0 showed two banners for one 400, each with the SDK's raw JSON: the client's log line and the summary's."""
+    llm, client, _ = _llm(_rejected("max_tokens: 999999 > 128000, which is the maximum"))
+    with caplog.at_level("INFO", logger="voicestream"), pytest.raises(LLMRejected) as info:
+        await _structured(llm)
+    assert str(info.value) == ("Claude rejected the request: max_tokens: 999999 > 128000, which is the maximum "
+                               "[HTTP 400, request req_011CheuxXEUmVAadr3kVuGTe]")
+    assert "{" not in str(info.value) and "Error code" not in str(info.value)
+    assert caplog.records == [] and len(client.messages.calls) == 1  # not retried, nothing logged here
+
+
+async def test_a_schema_too_large_to_compile_is_asked_for_in_the_prompt(caplog: pytest.LogCaptureFixture) -> None:
+    """The end-of-meeting notes' schema went over the API's grammar limit (0.7.0): the notes must be written all the same."""
+    answer = {**EMPTY, "meeting_title": "Q4 planning"}
+    llm, client, usages = _llm(
+        _rejected(GRAMMAR_TOO_LARGE),
+        _resp(f"Here it is:\n```json\n{json.dumps(answer)}\n```", thinking=True),
+        _resp(json.dumps(answer)),
+    )
+    with caplog.at_level("INFO", logger="voicestream"):
+        first = await _structured(llm, model="claude-opus-5-5", effort="high")
+        second = await _structured(llm, model="claude-opus-5-5", effort="high")
+    assert first.meeting_title == second.meeting_title == "Q4 planning"
+    strict, prompted, again = client.messages.calls
+    assert strict["output_config"]["format"]["type"] == "json_schema"
+    for call in (prompted, again):  # the effort stays, the format is in the prompt, after the same blocks
+        assert call["output_config"] == {"effort": "high"}
+        assert call["system"] == strict["system"]
+        *same, instructions = call["messages"][0]["content"]
+        assert same == strict["messages"][0]["content"]
+        assert "<json_schema>" in instructions["text"] and '"meeting_title"' in instructions["text"]
+    assert len(usages) == 2  # the refused request costs nothing
+    assert [r.levelname for r in caplog.records] == ["INFO"]  # handled: no banner
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["Sure! Here are the items: none", json.dumps({"new_items": "nope"}), '```json\n{"new_items": [\n```'],
+)
+async def test_a_prompted_answer_out_of_the_schema_is_an_llm_error(raw: str) -> None:
+    llm, _, _ = _llm(_rejected("Schema is too complex for compilation."), _resp(raw))
+    with pytest.raises(LLMError, match="invalid structured output"):
+        await _structured(llm)
+
+
+async def test_other_rejections_are_not_asked_again() -> None:
+    llm, client, _ = _llm(_rejected("output_config.format.schema: unsupported keyword 'oneOf'"))
+    with pytest.raises(LLMRejected, match="oneOf"):
+        await _structured(llm)
+    assert len(client.messages.calls) == 1 and llm.prompted_schemas == set()
+
+
+def test_api_message_without_a_body_or_a_status() -> None:
+    error = anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+    assert api_message(error) == "Connection error."
 
 
 async def test_non_api_errors_propagate_unchanged() -> None:

@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
-from .brain.llm import LLMError
+from .brain.llm import LLMError, LLMRejected
 from .brain.people import other_side, speaker_label, voice_labels
 from .models import ItemKind, ItemStatus, Meeting, TranscriptSegment, fmt_ts
 from .storage import list_sessions, load_meeting, read_transcript
@@ -390,7 +390,9 @@ async def ask(cfg: Config, library: Library, question: str, llm: LLM | None, *, 
             if days is None and q.days > 0:
                 asked_days = min(q.days, 3660)
         except Exception as exc:  # noqa: BLE001 - the search still works on the question's own words
-            log.info("ask: no search words from Claude (%s); using the question's", exc)
+            # quietly, except a 400: that is a bug to see (the client itself no longer logs it)
+            log.log(logging.WARNING if isinstance(exc, LLMRejected) else logging.INFO,
+                    "ask: no search words from Claude (%s); using the question's", exc)
     since = None
     if asked_days:
         start = datetime.combine(today - timedelta(days=asked_days - 1), datetime.min.time())

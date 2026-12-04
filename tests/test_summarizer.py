@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+from types import SimpleNamespace
+
 import pytest
 
 from helpers import OTHER_MEETING, WEDNESDAY, seg
 from voicestream.brain import summarizer as summarizer_mod
-from voicestream.brain.llm import LLMError, ScriptedLLM
+from voicestream.brain.llm import ClaudeLLM, LLMError, ScriptedLLM
 from voicestream.brain.prompts import SUMMARY_SYSTEM
 from voicestream.brain.schema import (
     WireClassification,
@@ -144,6 +147,39 @@ async def test_summary_falls_back_without_touching_items(cfg: Config, case: str)
     assert len(llm.calls) == (1 if case == "llm_error" else 0)
     assert {k: i.model_dump() for k, i in m.items.items()} == before
     assert m.title == "live title" and "## Decisions" in notes
+
+
+async def test_notes_survive_a_schema_too_large_for_the_api(cfg: Config, caplog: pytest.LogCaptureFixture) -> None:
+    """0.7.0: the API refused the notes' schema ("The compiled grammar is too large"), the meeting got basic
+    notes, and two banners said so in raw JSON. Now the notes are asked for in the prompt, and no banner shows."""
+    import httpx
+    from anthropic import BadRequestError
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    body = {"type": "error", "error": {"type": "invalid_request_error", "message": "The compiled grammar is too large, "
+                                       "which would cause performance issues."}}
+    answers: list[object] = [
+        BadRequestError("Error code: 400", response=httpx.Response(400, request=request), body=body),
+        _summary(followup_subject="Q4 recap", followup_body="Thanks all.").model_dump_json(),
+        WireTodoPlans(plans=[_plan("A2", "you", you_do="Send it.")]).model_dump_json(),
+    ]
+    sent: list[dict[str, object]] = []
+
+    class Messages:
+        async def create(self, **kw: object) -> object:
+            sent.append(kw)
+            nxt = answers.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=nxt)], stop_reason="end_turn", usage=None)
+
+    m, tracker = _meeting()
+    notes = await summarize(cfg, m, tracker, ClaudeLLM(client=SimpleNamespace(messages=Messages())), today=WEDNESDAY)
+    assert m.title == "Q4 planning" and "Planned Q4" in notes
+    assert m.followup_email is not None and m.followup_email.subject == "Q4 recap"
+    assert m.items["A2"].ai_plan is not None and m.items["A2"].ai_plan.you_do == "Send it."
+    assert ["format" in kw.get("output_config", {}) for kw in sent] == [True, False, True]  # the plans' schema compiles
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 async def test_notes_skip_cancelled_and_dismissed_and_tick_done(cfg: Config) -> None:

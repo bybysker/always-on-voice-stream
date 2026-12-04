@@ -4,6 +4,11 @@ Strict structured outputs allow at most 24 optional and 16 union-typed fields
 per request, so every field here is *required* and "absent" is encoded as an
 empty string / ``"none"`` / ``"unchanged"`` instead of ``null``. Converters turn
 them into the richer internal models in :mod:`voicestream.brain.tracker`.
+
+The compiled grammar of a request has a size limit too, which the API doesn't publish: every field
+here makes it bigger. :class:`WireSummary` went over it in 0.7.0 ("The compiled grammar is too large");
+a schema the API refuses so is asked for in the prompt instead (:meth:`ClaudeLLM.structured
+<voicestream.brain.llm.ClaudeLLM.structured>`), but a smaller one keeps the API's guarantee.
 """
 
 from __future__ import annotations
