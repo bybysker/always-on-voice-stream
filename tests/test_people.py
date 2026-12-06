@@ -11,7 +11,7 @@ from helpers import seg
 from starlette.testclient import TestClient
 from test_app_meetings import WED, StubHost, _save
 from test_session import Harness, IdleSource
-from test_summarizer import _summary
+from test_summarizer import _review, _summary
 
 from voicestream import known_people
 from voicestream.app.meetings import Meetings
@@ -238,7 +238,7 @@ async def test_the_summary_keeps_your_corrections(cfg: Config) -> None:
     add_person(m, "Sam", heard=True, strong=True)
     add_person(m, "Inès", you=True)
     remove_person(m, "Marc")
-    llm = ScriptedLLM([_summary(participants=["Marc", "Julie"])])
+    llm = ScriptedLLM([_summary(), _review(participants=["Marc", "Julie"])])
     await summarize(cfg, m, ItemTracker(m, None, cfg.user_name), llm)
     assert m.participants == ["Sam", "Inès", "Julie"]
     sent = llm.calls[0]["content"][1]["text"]
@@ -254,7 +254,7 @@ async def test_a_strong_name_nobody_knew_goes_when_claude_does_not_list_it(cfg: 
         add_person(m, name, heard=True, strong=True)
     known_people.remember(cfg.data_path, ["Nadia"], "earlier")
     known_people.remember(cfg.data_path, ["Tom"], m.id)  # learned from this very meeting: not known before it
-    await summarize(cfg, m, ItemTracker(m, None, cfg.user_name), ScriptedLLM([_summary(participants=["Julie"])]))
+    await summarize(cfg, m, ItemTracker(m, None, cfg.user_name), ScriptedLLM([_summary(), _review(participants=["Julie"])]))
     assert m.participants == ["Priya", "Nadia", "Julie"]
 
 

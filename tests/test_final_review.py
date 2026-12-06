@@ -33,7 +33,7 @@ from voicestream.audio.base import AudioSource, float_to_int16
 from voicestream.brain.dates import resolve_due
 from voicestream.brain.heuristic import extract_heuristic
 from voicestream.brain.llm import ScriptedLLM
-from voicestream.brain.schema import WireExtraction, WireSummary
+from voicestream.brain.schema import WireExtraction, WireReview, WireSummary
 from voicestream.brain.summarizer import detect_language, known_language, summarize
 from voicestream.brain.tracker import ExtractionResult, ItemTracker
 from voicestream.config import Config, DeepgramConfig, OpenAIRealtimeConfig, load_config
@@ -1017,10 +1017,10 @@ async def test_s3_summary_participants_replace_the_live_list(cfg: Config) -> Non
     m.segments.append(seg("Léa Dupont from Acme is unhappy with the renewal.", "system"))
     tracker.apply(ExtractionResult(participants=["Léa Dupont", "Sam"]))  # a live round listed a mention
     cfg.brain.provider = "anthropic"
-    llm = ScriptedLLM([WireSummary(title="Internal sync", tldr="", notes_markdown="", updates=[], missing_items=[],
-                                   participants=["Sam", "Alex"], speakers=[], language="en", followup_subject="", followup_body="",
-                                   template="general", fields=[], recap_overview="", recap_discussed=[], recap_next_steps=[],
-                                   classification=OTHER_MEETING)])
+    llm = ScriptedLLM([WireSummary(title="Internal sync", tldr="", notes_markdown="", speakers=[], language="en",
+                                   followup_subject="", followup_body="", template="general", fields=[], recap_overview="",
+                                   recap_discussed=[], recap_next_steps=[], classification=OTHER_MEETING),
+                       WireReview(updates=[], missing_items=[], participants=["Sam", "Alex"])])
     await summarize(cfg, m, tracker, llm)
     assert m.participants == ["Sam"]
 
@@ -1028,10 +1028,10 @@ async def test_s3_summary_participants_replace_the_live_list(cfg: Config) -> Non
 def test_s3_prompts_ask_for_attendees_only() -> None:
     from voicestream.brain.prompts import EXTRACTION_SYSTEM, SUMMARY_SYSTEM
     from voicestream.brain.schema import WireExtraction as WE
-    from voicestream.brain.schema import WireSummary as WS
+    from voicestream.brain.schema import WireReview as WR
 
     for text in (EXTRACTION_SYSTEM, SUMMARY_SYSTEM, WE.model_fields["participants"].description,
-                 WS.model_fields["participants"].description):
+                 WR.model_fields["participants"].description):
         assert "only talked about" in (text or "")
 
 

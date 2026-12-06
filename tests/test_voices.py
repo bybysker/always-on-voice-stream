@@ -15,7 +15,7 @@ from test_app_meetings import WED
 from voicestream import voices
 from voicestream.brain.llm import ScriptedLLM
 from voicestream.brain.people import name_voice, speaker_label, voice_labels
-from voicestream.brain.schema import WireSpeaker, WireSummary
+from voicestream.brain.schema import WireReview, WireSpeaker, WireSummary
 from voicestream.brain.summarizer import full_transcript, summarize
 from voicestream.brain.tracker import ItemTracker
 from voicestream.config import Config
@@ -178,12 +178,11 @@ async def test_claude_names_the_voices_it_can_tell(cfg: Config) -> None:
     name_voice(m, 3, "Sam", by_you=True)
     assert "[#1 00:03 Speaker 1] Sure, sharing now" in full_transcript(m)
     cfg.brain.provider = "anthropic"
-    reply = WireSummary(title="Sync", tldr="", notes_markdown="", updates=[], missing_items=[],
-                        participants=["Julie", "Paul"], language="en", followup_subject="", followup_body="", template="general", fields=[],
+    reply = WireSummary(title="Sync", tldr="", notes_markdown="", language="en", followup_subject="", followup_body="", template="general", fields=[],
                         recap_overview="", recap_discussed=[], recap_next_steps=[], classification=OTHER_MEETING,
                         speakers=[WireSpeaker(speaker="Speaker 1", name="Julie"), WireSpeaker(speaker="speaker 2", name="Paul"),
                                   WireSpeaker(speaker="Speaker 3", name="Samuel"), WireSpeaker(speaker="Bob", name="Bob")])
-    await summarize(cfg, m, ItemTracker(m, None, "Alex", today=WEDNESDAY), ScriptedLLM([reply]))
+    await summarize(cfg, m, ItemTracker(m, None, "Alex", today=WEDNESDAY), ScriptedLLM([reply, WireReview(updates=[], missing_items=[], participants=["Julie", "Paul"])]))
     assert m.voices == {"1": "Julie", "2": "Paul", "3": "Sam"}  # yours stays; a label that isn't a voice is ignored
 
 

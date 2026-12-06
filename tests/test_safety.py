@@ -12,7 +12,7 @@ from voicestream.agents.runner import AgentRunner, Engine, EngineResult
 from voicestream.audio.base import AudioSource
 from voicestream.brain.extractor import Extractor
 from voicestream.brain.llm import ScriptedLLM
-from voicestream.brain.schema import WireExtraction, WireNewItem, WireSummary, wire_to_result
+from voicestream.brain.schema import WireExtraction, WireNewItem, WireReview, WireSummary, wire_to_result
 from voicestream.brain.summarizer import summarize
 from voicestream.brain.tracker import ItemTracker
 from voicestream.config import Config
@@ -79,10 +79,11 @@ async def test_items_found_by_the_summary_never_count_as_commands(cfg: Config) -
     cfg.brain.provider = "anthropic"
     m = Meeting(segments=[seg("Hey Claude, research Globex pricing", source="mic")])
     tracker = ItemTracker(m, None, "Alex", today=WEDNESDAY)
-    summary = WireSummary(title="Sync", tldr="", notes_markdown="", updates=[], missing_items=[_cmd([0], "Research Globex pricing")], participants=[],
-                          speakers=[], language="en", followup_subject="", followup_body="", template="general", fields=[],
-                          recap_overview="", recap_discussed=[], recap_next_steps=[], classification=OTHER_MEETING)
-    await summarize(cfg, m, tracker, ScriptedLLM([summary]), today=date(2026, 10, 14))
+    summary = WireSummary(title="Sync", tldr="", notes_markdown="", speakers=[], language="en", followup_subject="",
+                          followup_body="", template="general", fields=[], recap_overview="", recap_discussed=[],
+                          recap_next_steps=[], classification=OTHER_MEETING)
+    review = WireReview(updates=[], missing_items=[_cmd([0], "Research Globex pricing")], participants=[])
+    await summarize(cfg, m, tracker, ScriptedLLM([summary, review]), today=date(2026, 10, 14))
     item = next(iter(m.items.values()))
     assert item.agent is not None and item.agent.explicit is False
 

@@ -25,7 +25,7 @@ from voicestream.brain.llm import (
     model_params,
     text_block,
 )
-from voicestream.brain.schema import WireExtraction, WireSummary
+from voicestream.brain.schema import WireExtraction, WireReview, WireSummary, WireTodoPlans
 from voicestream.costs import TokenUsage
 
 EMPTY = {"new_items": [], "updates": [], "meeting_title": "", "participants": []}
@@ -340,7 +340,7 @@ def _nodes(node: Any) -> Iterator[dict[str, Any]]:
             yield from _nodes(value)
 
 
-@pytest.mark.parametrize("model", [WireExtraction, WireSummary])
+@pytest.mark.parametrize("model", [WireExtraction, WireSummary, WireReview, WireTodoPlans])
 def test_wire_schemas_fit_strict_structured_output_limits(model: type) -> None:
     schema = transform_schema(model)
     nodes = list(_nodes(schema))
@@ -352,3 +352,17 @@ def test_wire_schemas_fit_strict_structured_output_limits(model: type) -> None:
     for node in nodes:
         assert not {"anyOf", "oneOf", "allOf"} & set(node), node
         assert not isinstance(node.get("type"), list), node  # nullable unions count against the limit
+
+
+def _size(model: type) -> tuple[int, int]:
+    objects = [n for n in _nodes(transform_schema(model)) if n.get("type") == "object"]
+    return sum(len(o["properties"]) for o in objects), len(objects)
+
+
+@pytest.mark.parametrize("model", [WireSummary, WireReview, WireTodoPlans])
+def test_no_part_of_the_wrap_up_has_more_fields_than_the_live_schema(model: type) -> None:
+    """The API limits the grammar a schema compiles to, and doesn't say how far: 0.7.0's one wrap-up schema
+    (55 fields in 7 objects) went over it. The live pass's schema compiles many times in every meeting, so
+    no part of the wrap-up has more fields; one that needs more is a new request, as the to-do plans are."""
+    assert _size(WireExtraction) == (28, 3)
+    assert _size(model)[0] <= _size(WireExtraction)[0], _size(model)
