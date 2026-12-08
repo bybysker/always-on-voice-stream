@@ -1,12 +1,20 @@
-"""End-of-meeting consolidation: one stronger-model pass over the whole meeting
-that fixes/merges the live items and writes the notes, then (``brain.todo_prompts``) a second, separate
-pass that plans the user's to-dos with AI, so that a failure there never costs the notes."""
+"""End-of-meeting consolidation: a stronger-model pass over the whole meeting, in parts, so that one part
+that fails never costs the others:
+
+    transcript ─┬─ the notes (WireSummary) ───────────────┐
+                └─ the item review (WireReview) ─ applied ┴─ the to-do plans (WireTodoPlans,
+                                                             ``brain.todo_prompts``)
+
+The notes and the review are asked for side by side; each part's schema stays small enough for the API to
+compile (:mod:`.schema`)."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import date, datetime
+from typing import TypeVar
 
 from .. import known_people
 from ..config import Config
@@ -16,8 +24,16 @@ from ..transcribe.echo import words
 from .llm import LLM, Block, LLMError, text_block
 from .people import finalize, name_voice, other_side, speaker_label, voice_labels
 from .prompts import SUMMARY_SYSTEM, business_context, meeting_context, render_items, render_screen, render_segment
-from .schema import WireSummary, WireTodoPlan, WireTodoPlans, wire_new_to_item, wire_to_classification, wire_update_to_update
-from .templates import GENERAL, choose, fields_for, prompt_block
+from .schema import (
+    WireReview,
+    WireSummary,
+    WireTodoPlan,
+    WireTodoPlans,
+    wire_new_to_item,
+    wire_to_classification,
+    wire_update_to_update,
+)
+from .templates import GENERAL, Template, choose, fields_for, prompt_block
 from .tracker import ExtractionResult, ItemTracker
 
 log = logging.getLogger(__name__)
@@ -52,83 +68,107 @@ async def summarize(
     """Consolidate items and set ``meeting.summary_markdown``. Returns the notes markdown."""
     today = today or date.today()
     if llm is not None and budget_ok and meeting.segments:
-        try:
-            others = cfg.capture.system.label
-            other = other_side(meeting, sure=True)
-            named = (f"\nThe other side of the meeting ('{others}' lines) is {other}: their lines carry that name."
-                     if other and voice_labels(meeting) is None else "")
-            template, templates = choose(cfg.brain, meeting.template_choice)
-            content = [
-                text_block(f"<transcript>\n{full_transcript(meeting, others)}\n</transcript>", cache=True),
-                text_block(
-                    meeting_context(meeting, cfg.user_name, today, cfg.brain.attendees, cfg.brain.language)
-                    + named
-                    + (f"\n{business}" if (business := business_context(cfg.brain.business)) else "")
-                    + f"\n\n{prompt_block(template, templates, cfg.brain)}"
-                    + f"\n\nItems captured live:\n{render_items([i for i in meeting.items.values() if not i.dismissed])}"
-                ),
-            ]
-            wire = await llm.structured(
-                model=cfg.brain.summary_model,
-                system=SUMMARY_SYSTEM,
-                content=content,
-                schema=WireSummary,
-                max_tokens=12000,  # the notes, the follow-up email and the summary to send
-                effort=cfg.brain.summary_effort,
-            )
-            tracker.apply(
-                ExtractionResult(
-                    # found after the fact: never a live voice command that may auto-run an agent
-                    new_items=[wire_new_to_item(i).model_copy(update={"explicit_request": False}) for i in wire.missing_items],
-                    updates=[wire_update_to_update(u) for u in wire.updates],
-                ),
-                {i: s.id for i, s in enumerate(meeting.segments)},
-            )
-            if wire.participants:
-                # the whole meeting tells who took part better than the live pass, which may have kept
-                # someone who was only mentioned (and sinks like HubSpot file the notes on these people);
-                # names you added, or known ones you clearly spoke to, stay (brain.people.finalize)
-                known = [*cfg.brain.attendees, *known_people.known_before(cfg.data_path, meeting.id)]
-                finalize(meeting, wire.participants, cfg.user_name, known)
-                tracker.publish_people()
-            for sp in wire.speakers:
-                # "Speaker 2" → voice 2: a voice you named keeps your name (name_voice), one already named keeps it
-                number = re.fullmatch(r"\s*speaker\s+(\d+)\s*", sp.speaker, flags=re.IGNORECASE)
-                if number and sp.name.strip() and number.group(1) not in meeting.voices:
-                    name_voice(meeting, int(number.group(1)), sp.name, by_you=False)
-            # the template you chose, else the one Claude picked (one that doesn't exist: the general one)
-            used = template or templates.get(wire.template.strip()) or templates[GENERAL]
-            meeting.template = used.id
-            answers = {f.name.strip().casefold(): " ".join(f.value.split())[:300] for f in wire.fields}
-            meeting.fields = {f.name: answers.get(f.name.casefold(), "") for f in fields_for(used, cfg.brain)}
-            if wire.title.strip():
-                meeting.title = wire.title.strip()[:120]
-            meeting.tldr = wire.tldr.strip() or None
-            meeting.notes_body = wire.notes_markdown.strip() or None
-            if cfg.brain.language == "auto":  # a forced language stays, whatever was spoken
-                meeting.language = (wire.language or "").strip().lower()[:5] or meeting.language
-            if wire.followup_subject.strip() and wire.followup_body.strip():
-                meeting.followup_email = FollowUpEmail(
-                    subject=wire.followup_subject.strip()[:200], body_markdown=wire.followup_body.strip()
-                )
-            # written again: Claude's text replaces yours (the page asks first), the items you left out stay out
-            meeting.recap = Recap(
-                overview=" ".join(wire.recap_overview.split())[:1200],
-                discussed=recap_points(wire.recap_discussed),
-                next_steps=recap_points(wire.recap_next_steps),
-                hidden=meeting.recap.hidden if meeting.recap else [],
-            )
-            actions = [i.id for i in meeting.items_of(ItemKind.ACTION)]
-            meeting.classification = keep_yours(meeting.classification,
-                                                wire_to_classification(wire.classification, actions))
-        except LLMError as exc:
-            log.warning("summary failed (%s); writing basic notes", exc)
-        else:
+        others = cfg.capture.system.label
+        other = other_side(meeting, sure=True)
+        named = (f"\nThe other side of the meeting ('{others}' lines) is {other}: their lines carry that name."
+                 if other and voice_labels(meeting) is None else "")
+        template, templates = choose(cfg.brain, meeting.template_choice)
+        transcript = text_block(f"<transcript>\n{full_transcript(meeting, others)}\n</transcript>", cache=True)
+        context = text_block(
+            meeting_context(meeting, cfg.user_name, today, cfg.brain.attendees, cfg.brain.language)
+            + named
+            + (f"\n{business}" if (business := business_context(cfg.brain.business)) else "")
+            + f"\n\n{prompt_block(template, templates, cfg.brain)}"
+            + f"\n\nItems captured live:\n{render_items([i for i in meeting.items.values() if not i.dismissed])}"
+        )
+        summary, review = await asyncio.gather(
+            _ask(cfg, llm, WireSummary, [transcript, context, text_block(SUMMARY_PART)],
+                 max_tokens=12000),  # the notes, the follow-up email and the summary to send
+            _ask(cfg, llm, WireReview, [transcript, context, text_block(REVIEW_PART)], max_tokens=8000),
+        )
+        if isinstance(summary, LLMError):
+            log.warning("summary failed (%s); writing basic notes", summary)
+        if isinstance(review, LLMError) and str(review) != str(summary):  # one problem, one warning
+            log.warning("item review failed (%s); the live items are kept as they are", review)
+        if not isinstance(review, LLMError):
+            apply_review(cfg, meeting, tracker, review)
+        if not isinstance(summary, LLMError):
+            apply_summary(cfg, meeting, summary, template or templates.get(summary.template.strip()) or templates[GENERAL])
             if cfg.brain.todo_prompts:
-                await plan_todos(cfg, meeting, llm, content[0], today)
+                await plan_todos(cfg, meeting, llm, transcript, today)
     if not meeting.language:  # no model summary (offline, over budget, failed): still French notes for a French meeting
         meeting.language = detect_language(" ".join(s.text for s in meeting.segments))
     return rerender(meeting, cfg.user_name)
+
+
+SUMMARY_PART = ("This request is only for the notes: title, tldr, template, notes_markdown, fields, speakers, language, "
+                "the follow-up email, the summary to send (recap_*) and the classification. The live items are "
+                "reviewed in another request.")
+REVIEW_PART = ("This request is only for the review of the items captured live: updates, missing_items and "
+               "participants. The notes are written in another request.")
+
+W = TypeVar("W", WireSummary, WireReview)
+
+
+async def _ask(cfg: Config, llm: LLM, schema: type[W], content: list[Block], max_tokens: int) -> W | LLMError:
+    """One part of the wrap-up; its failure comes back as a value, so that the other part still counts."""
+    try:
+        return await llm.structured(model=cfg.brain.summary_model, system=SUMMARY_SYSTEM, content=content,
+                                    schema=schema, max_tokens=max_tokens, effort=cfg.brain.summary_effort)
+    except LLMError as exc:
+        return exc
+
+
+def apply_review(cfg: Config, meeting: Meeting, tracker: ItemTracker, wire: WireReview) -> None:
+    """The live items, corrected and completed by the whole meeting, and who took part."""
+    tracker.apply(
+        ExtractionResult(
+            # found after the fact: never a live voice command that may auto-run an agent
+            new_items=[wire_new_to_item(i).model_copy(update={"explicit_request": False}) for i in wire.missing_items],
+            updates=[wire_update_to_update(u) for u in wire.updates],
+        ),
+        {i: s.id for i, s in enumerate(meeting.segments)},
+    )
+    if wire.participants:
+        # the whole meeting tells who took part better than the live pass, which may have kept
+        # someone who was only mentioned (and sinks like HubSpot file the notes on these people);
+        # names you added, or known ones you clearly spoke to, stay (brain.people.finalize)
+        known = [*cfg.brain.attendees, *known_people.known_before(cfg.data_path, meeting.id)]
+        finalize(meeting, wire.participants, cfg.user_name, known)
+        tracker.publish_people()
+
+
+def apply_summary(cfg: Config, meeting: Meeting, wire: WireSummary, used: Template) -> None:
+    """The notes and what goes with them. ``used``: the template you chose, else the one Claude picked (one
+    that doesn't exist: the general one). After :func:`apply_review`: the classification's to-dos are the
+    reviewed ones."""
+    for sp in wire.speakers:
+        # "Speaker 2" → voice 2: a voice you named keeps your name (name_voice), one already named keeps it
+        number = re.fullmatch(r"\s*speaker\s+(\d+)\s*", sp.speaker, flags=re.IGNORECASE)
+        if number and sp.name.strip() and number.group(1) not in meeting.voices:
+            name_voice(meeting, int(number.group(1)), sp.name, by_you=False)
+    meeting.template = used.id
+    answers = {f.name.strip().casefold(): " ".join(f.value.split())[:300] for f in wire.fields}
+    meeting.fields = {f.name: answers.get(f.name.casefold(), "") for f in fields_for(used, cfg.brain)}
+    if wire.title.strip():
+        meeting.title = wire.title.strip()[:120]
+    meeting.tldr = wire.tldr.strip() or None
+    meeting.notes_body = wire.notes_markdown.strip() or None
+    if cfg.brain.language == "auto":  # a forced language stays, whatever was spoken
+        meeting.language = (wire.language or "").strip().lower()[:5] or meeting.language
+    if wire.followup_subject.strip() and wire.followup_body.strip():
+        meeting.followup_email = FollowUpEmail(
+            subject=wire.followup_subject.strip()[:200], body_markdown=wire.followup_body.strip()
+        )
+    # written again: Claude's text replaces yours (the page asks first), the items you left out stay out
+    meeting.recap = Recap(
+        overview=" ".join(wire.recap_overview.split())[:1200],
+        discussed=recap_points(wire.recap_discussed),
+        next_steps=recap_points(wire.recap_next_steps),
+        hidden=meeting.recap.hidden if meeting.recap else [],
+    )
+    actions = [i.id for i in meeting.items_of(ItemKind.ACTION)]
+    meeting.classification = keep_yours(meeting.classification, wire_to_classification(wire.classification, actions))
 
 
 MAX_PROMPT_CHARS = 4000

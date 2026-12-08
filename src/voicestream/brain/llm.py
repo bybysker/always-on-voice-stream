@@ -11,6 +11,12 @@ Notes on the Claude 5.x API (checked 2026-10):
   cheapest mode; Opus 5.5 always thinks (omit the param).
 * Strict schemas allow at most 24 optional and 16 union-typed fields, so the
   wire schemas in :mod:`voicestream.brain.schema` make every field required.
+* The API also limits the size of the grammar a schema compiles to, and doesn't publish that limit
+  ("The compiled grammar is too large", "Schema is too complex for compilation"). A schema it refuses
+  so is asked for in the prompt instead, checked by pydantic (:meth:`ClaudeLLM.structured`): the
+  end-of-meeting notes are written all the same (in 0.7.0 they became basic notes).
+* A 400 is logged once, by the caller, in plain words (:func:`api_message`): the client logging
+  it too showed two banners for one problem, each with the SDK's raw JSON (0.7.0).
 """
 
 from __future__ import annotations
@@ -40,6 +46,50 @@ class LLMError(RuntimeError):
 
 class LLMUnavailable(LLMError):
     """No credentials / SDK; permanent for this process."""
+
+
+class LLMRejected(LLMError):
+    """Claude answered 400: a bug, or a parameter or schema the model doesn't take. A retry gets the same
+    answer. ``api_message`` is what the API said, for the callers that act on it."""
+
+    def __init__(self, text: str, api_message: str) -> None:
+        super().__init__(text)
+        self.api_message = api_message
+
+
+SCHEMA_TOO_COMPLEX = re.compile(r"grammar is too large|too complex for compilation", re.IGNORECASE)
+"""The API's words when a JSON schema compiles to a grammar over its size limit."""
+
+
+def api_message(exc: BaseException) -> str:
+    """An API error in plain words: the API's own message (``str(exc)`` is the SDK's "Error code: 400 -"
+    and the raw JSON of the body), then the HTTP status and the request id that Anthropic's support asks for."""
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    said = error.get("message") if isinstance(error, dict) else None
+    said = " ".join(str(said or getattr(exc, "message", "") or exc).split())
+    status, request_id = getattr(exc, "status_code", None), getattr(exc, "request_id", None)
+    ref = ", ".join(x for x in (f"HTTP {status}" if status else "", f"request {request_id}" if request_id else "") if x)
+    return f"{said} [{ref}]" if ref else said
+
+
+def json_instructions(schema: type[BaseModel]) -> str:
+    """The answer's format, said in the prompt, for a schema the API can't compile (see :meth:`ClaudeLLM.structured`)."""
+    from anthropic import transform_schema
+
+    return (
+        "Answer with one JSON object and nothing else: no text before or after it, no code fence. It must follow "
+        "this JSON schema, with every property present:\n"
+        f"<json_schema>\n{json.dumps(transform_schema(schema), ensure_ascii=False)}\n</json_schema>"
+    )
+
+
+def json_object(raw: str) -> Any:
+    """The JSON object in an answer that no schema held: a code fence or a line around it is skipped."""
+    start = raw.find("{")
+    if start < 0:
+        raise json.JSONDecodeError("no JSON object", raw, 0)
+    return json.JSONDecoder().raw_decode(raw, start)[0]
 
 
 def text_block(text: str, cache: bool = False) -> Block:
@@ -141,6 +191,8 @@ class ClaudeLLM(LLM):
     ) -> None:
         super().__init__(on_usage)
         self.timeout = timeout
+        self.prompted_schemas: set[type[BaseModel]] = set()
+        """Schemas the API refused to compile: asked for in the prompt from then on, without a failed request first."""
         if client is not None:
             self.client = client
             return
@@ -171,16 +223,18 @@ class ClaudeLLM(LLM):
         try:
             return await self.client.messages.create(**kwargs)
         except Exception as exc:
-            if anthropic is not None and isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
-                raise LLMUnavailable(f"Claude authentication failed: {exc}") from exc
-            if anthropic is not None and getattr(exc, "status_code", None) == 402:
-                raise LLMUnavailable(f"Claude billing error: {exc}") from exc
-            if anthropic is not None and isinstance(exc, anthropic.BadRequestError):
-                # 400s are bugs or unsupported params: surface loudly, don't retry
-                log.error("Claude rejected the request: %s", getattr(exc, "message", exc))
-            if anthropic is not None and isinstance(exc, anthropic.APIError):
-                raise LLMError(f"{type(exc).__name__}: {getattr(exc, 'message', exc)}") from exc
-            raise
+            if anthropic is None or not isinstance(exc, anthropic.APIError):
+                raise
+            said = api_message(exc)
+            if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+                raise LLMUnavailable(f"Claude authentication failed: {said}") from exc
+            if getattr(exc, "status_code", None) == 402:
+                raise LLMUnavailable(f"Claude billing error: {said}") from exc
+            if isinstance(exc, anthropic.BadRequestError):
+                # a bug or a parameter the model doesn't take: not retried. Not logged here: the caller
+                # logs it with what it means for you ("writing basic notes"), and one problem is one banner
+                raise LLMRejected(f"Claude rejected the request: {said}", said) from exc
+            raise LLMError(f"{type(exc).__name__}: {said}") from exc
 
     def _account(self, model: str, resp: Any, hook: UsageHook | None) -> None:
         usage = getattr(resp, "usage", None)
@@ -202,21 +256,44 @@ class ClaudeLLM(LLM):
         effort: str | None = "low",
         usage_hook: UsageHook | None = None,
     ) -> M:
+        """The answer as ``schema``: held to it by the API's structured outputs, or, for a schema the API
+        refuses to compile (:data:`SCHEMA_TOO_COMPLEX`), asked for in the prompt and checked here. The
+        system prompt and ``content`` stay the same either way, so the prompt cache serves them."""
         from anthropic import transform_schema
 
         params = model_params(model, effort)
-        output_config = dict(params.pop("output_config", {}))
-        output_config["format"] = {"type": "json_schema", "schema": transform_schema(schema)}
-        resp = await self._create(
-            model=model,
-            max_tokens=max_tokens,
-            system=[text_block(system, cache=True)],
-            messages=[{"role": "user", "content": list(content)}],
-            output_config=output_config,
-            timeout=call_timeout(self.timeout, max_tokens),
+        effort_config = params.pop("output_config", None)
+        request: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": [text_block(system, cache=True)],
+            "timeout": call_timeout(self.timeout, max_tokens),
             **params,
+        }
+        if schema not in self.prompted_schemas:
+            output_config = {**(effort_config or {}),
+                             "format": {"type": "json_schema", "schema": transform_schema(schema)}}
+            try:
+                resp = await self._create(**request, messages=[{"role": "user", "content": list(content)}],
+                                          output_config=output_config)
+            except LLMRejected as exc:
+                if not SCHEMA_TOO_COMPLEX.search(exc.api_message):
+                    raise
+                # not a banner: the answer still comes, only its format is said in the prompt now
+                log.info("Claude can't compile the %s schema (%s); asking for it in the prompt from now on",
+                         schema.__name__, exc.api_message)
+                self.prompted_schemas.add(schema)
+            else:
+                return self._parsed(model, resp, usage_hook, schema, json.loads)
+        if effort_config:
+            request["output_config"] = effort_config
+        resp = await self._create(
+            **request, messages=[{"role": "user", "content": [*content, text_block(json_instructions(schema))]}]
         )
-        self._account(model, resp, usage_hook)
+        return self._parsed(model, resp, usage_hook, schema, json_object)
+
+    def _parsed(self, model: str, resp: Any, hook: UsageHook | None, schema: type[M], load: Callable[[str], Any]) -> M:
+        self._account(model, resp, hook)
         stop = getattr(resp, "stop_reason", None)
         if stop == "refusal":
             raise LLMError(f"model refused: {getattr(resp, 'stop_details', None)}")
@@ -224,7 +301,7 @@ class ClaudeLLM(LLM):
             raise LLMError("structured output truncated (max_tokens); raise brain.max_output_tokens")
         raw = self._text_of(resp)
         try:
-            return schema.model_validate(json.loads(raw))
+            return schema.model_validate(load(raw))
         except (json.JSONDecodeError, ValidationError) as exc:
             raise LLMError(f"invalid structured output: {exc}; got {raw[:300]!r}") from exc
 

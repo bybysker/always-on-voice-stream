@@ -4,6 +4,13 @@ Strict structured outputs allow at most 24 optional and 16 union-typed fields
 per request, so every field here is *required* and "absent" is encoded as an
 empty string / ``"none"`` / ``"unchanged"`` instead of ``null``. Converters turn
 them into the richer internal models in :mod:`voicestream.brain.tracker`.
+
+The compiled grammar of a request has a size limit too, which the API doesn't publish: every field
+here makes it bigger. The wrap-up's one schema went over it (55 fields in 7 objects: "The compiled grammar
+is too large", with no change on our side since 0.6.1), so the wrap-up asks in parts, none bigger than :class:`WireExtraction` (28 fields
+in 3 objects: the live pass sends it many times in every meeting): :class:`WireSummary` and
+:class:`WireReview` side by side, then :class:`WireTodoPlans`. A schema the API refuses all the same is
+asked for in the prompt instead (:meth:`ClaudeLLM.structured <voicestream.brain.llm.ClaudeLLM.structured>`).
 """
 
 from __future__ import annotations
@@ -96,7 +103,21 @@ class WireTodoPlans(BaseModel):
     plans: list[WireTodoPlan] = Field(description="One per to-do listed in the request: what an AI can do of it and what the user does.")
 
 
+class WireReview(BaseModel):
+    """The item review of the wrap-up, asked for next to :class:`WireSummary` (the same shape as the live
+    pass's :class:`WireExtraction`, so its grammar compiles)."""
+
+    updates: list[WireUpdate] = Field(description="Corrections to existing items after reading the whole meeting.")
+    missing_items: list[WireNewItem] = Field(description="Important items the live pass missed; [] if none.")
+    participants: list[str] = Field(
+        description="Everyone who took part (spoke, or was addressed as present), the user excepted; never people "
+        "who were only talked about."
+    )
+
+
 class WireSummary(BaseModel):
+    """The notes of the wrap-up: everything it writes. The items are reviewed in :class:`WireReview`."""
+
     title: str = Field(description="Short descriptive meeting title.")
     tldr: str = Field(description="2-3 sentence summary.")
     template: str = Field(description="Id of the notes template the notes follow (the one given, or the one picked).")
@@ -105,12 +126,6 @@ class WireSummary(BaseModel):
         "Do NOT include the action-item list (it is rendered separately), nor the fields."
     )
     fields: list[WireField] = Field(description="One entry per field listed in the context for the template used; [] if none are listed.")
-    updates: list[WireUpdate] = Field(description="Corrections to existing items after reading the whole meeting.")
-    missing_items: list[WireNewItem] = Field(description="Important items the live pass missed; [] if none.")
-    participants: list[str] = Field(
-        description="Everyone who took part (spoke, or was addressed as present), the user excepted; never people "
-        "who were only talked about."
-    )
     speakers: list[WireSpeaker] = Field(
         description="Who each 'Speaker N' of the transcript is, only when the transcript makes it clear (they introduce "
         "themselves, or answer right after being addressed by name); [] if none or no 'Speaker N' lines."

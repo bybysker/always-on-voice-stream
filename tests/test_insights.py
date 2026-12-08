@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 from test_app_host import _factory, _write_config
-from helpers import OTHER_MEETING
+from helpers import NO_REVIEW, OTHER_MEETING
 from test_app_meetings import WED, _save
 
 from voicestream import mcp_server
@@ -41,7 +41,7 @@ def seg(text: str, source: str = "system", t: float = 0.0, dur: float = 4.0, spe
 
 def _summary(**kw: Any) -> dict[str, Any]:
     return {"title": "Acme discovery", "tldr": "Acme wants fewer no-shows.", "notes_markdown": "## Summary\n\n- Acme call.",
-            "updates": [], "missing_items": [], "participants": ["Léa"], "speakers": [], "language": "en",
+            "speakers": [], "language": "en",
             "followup_subject": "", "followup_body": "", "template": "general", "fields": [],
             "recap_overview": "", "recap_discussed": [], "recap_next_steps": [],
             "classification": OTHER_MEETING.model_dump(), **kw}
@@ -110,7 +110,7 @@ async def test_claude_picks_the_template_and_fills_its_fields() -> None:
         {"name": "budget", "value": "  40 000 € a year "},  # names matched case aside, values tidied
         {"name": "Competitors", "value": "Globex"},
         {"name": "Invented", "value": "dropped"},
-    ])])
+    ]), NO_REVIEW])
     notes = await summarize(cfg, m, ItemTracker(m, None, "Alex", today=TODAY), llm, today=TODAY)
     content = llm.calls[0]["content"][1]["text"]
     assert "Notes templates — pick the one that fits" in content and "- recruiting (Job interview)" in content
@@ -125,13 +125,13 @@ async def test_claude_picks_the_template_and_fills_its_fields() -> None:
 async def test_a_chosen_template_wins_and_an_unknown_pick_is_general() -> None:
     cfg = Config(user_name="Alex", brain={"notes_template": "project"})  # type: ignore[arg-type]
     m = Meeting(segments=[seg("We are late on the API.")])
-    llm = ScriptedLLM([_summary(template="sales", fields=[{"name": "Status", "value": "late"}])])
+    llm = ScriptedLLM([_summary(template="sales", fields=[{"name": "Status", "value": "late"}]), NO_REVIEW])
     await summarize(cfg, m, ItemTracker(m, None, "Alex", today=TODAY), llm, today=TODAY)
     assert "Notes template: project (Team or project meeting)" in llm.calls[0]["content"][1]["text"]
     assert m.template == "project" and m.fields == {"Status": "late"}  # Claude's "sales" ignored: you chose
     # picked on the meeting's page: auto, and Claude's pick doesn't exist
     m.template_choice = "auto"
-    await summarize(cfg, m, ItemTracker(m, None, "Alex", today=TODAY), ScriptedLLM([_summary(template="board")]), today=TODAY)
+    await summarize(cfg, m, ItemTracker(m, None, "Alex", today=TODAY), ScriptedLLM([_summary(template="board"), NO_REVIEW]), today=TODAY)
     assert m.template == "general" and m.fields == {}
 
 

@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from test_session import Harness, IdleSource
-from test_summarizer import _missing, _summary
+from test_summarizer import _missing, _review, _summary
 
 from helpers import seg
 from voicestream.app import meetings as meetings_mod
@@ -225,7 +225,7 @@ async def test_push_reports_failures_per_item(cfg: Config, saved: dict[str, Path
 async def test_summarize_resolves_dates_from_the_meeting_day(cfg: Config, saved: dict[str, Path]) -> None:
     meeting, _ = load_meeting(saved["old"])
     assert meeting_day(cfg, meeting).isoformat() == "2026-10-14"
-    llm = ScriptedLLM([_summary(missing_items=[_missing("Book the offsite venue", due_text="by Friday", segment_refs=[0])])])
+    llm = ScriptedLLM([_summary(), _review(missing_items=[_missing("Book the offsite venue", due_text="by Friday", segment_refs=[0])])])
     notes = await summarize_meeting(cfg, meeting, llm)
     venue = next(i for i in meeting.items.values() if i.title == "Book the offsite venue")
     assert venue.due_date == "2026-10-16"  # that Friday, whatever day it is now

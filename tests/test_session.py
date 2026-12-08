@@ -22,7 +22,15 @@ from voicestream.agents.runner import Engine, EngineResult
 from voicestream.audio.base import AudioSource, Clock, float_to_int16
 from voicestream.audio.file import WavFileSource
 from voicestream.brain.llm import ScriptedLLM
-from voicestream.brain.schema import WireClassification, WireExtraction, WireNewItem, WireSummary, WireTodoPlans, WireUpdate
+from voicestream.brain.schema import (
+    WireClassification,
+    WireExtraction,
+    WireNewItem,
+    WireReview,
+    WireSummary,
+    WireTodoPlans,
+    WireUpdate,
+)
 from voicestream.config import Config
 from voicestream.costs import CostMeter
 from voicestream.events import EventBus
@@ -170,18 +178,18 @@ async def test_recording_to_notes_todos_and_costs(cfg: Config, tmp_path: Path) -
     summary = _wire(
         WireSummary,
         title="Acme pricing sync", tldr="Sam sends Acme the revised pricing; Alex drafts the launch email.",
-        notes_markdown="## Summary\n\n- Acme asked twice for revised pricing.",
-        updates=[_update("A2", due_date="2026-10-20")], participants=["Sam"], language="en",
+        notes_markdown="## Summary\n\n- Acme asked twice for revised pricing.", language="en",
     )
-    llm = ScriptedLLM([extraction, summary, _wire(WireTodoPlans, plans=[])])
+    review = _wire(WireReview, updates=[_update("A2", due_date="2026-10-20")], participants=["Sam"])
+    llm = ScriptedLLM([extraction, summary, review, _wire(WireTodoPlans, plans=[])])
     clock = Clock()
     h = Harness(cfg, _wav_sources(tmp_path, clock, mic=bursts(3)), {"mic": lines}, llm=llm, clock=clock)
     await asyncio.wait_for(h.a.run(), 30)
 
-    # what Claude was asked: the live pass sees numbered lines, the summary sees everything + live items,
-    # then a separate request plans the user's to-dos (never Sam's) on the same cached transcript
-    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireSummary, WireTodoPlans]
-    live, final, plans = llm.calls
+    # what Claude was asked: the live pass sees numbered lines, the notes and the item review see everything +
+    # live items, then a separate request plans the user's to-dos (never Sam's) on the same cached transcript
+    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireSummary, WireReview, WireTodoPlans]
+    live, final, _, plans = llm.calls
     assert (plans["system"], plans["content"][0]) == (final["system"], final["content"][0])
     assert "Draft the launch email" in plans["content"][1]["text"] and "pricing deck" not in plans["content"][1]["text"]
     assert live["model"] == cfg.brain.model and final["model"] == cfg.brain.summary_model
@@ -232,7 +240,7 @@ async def test_recording_to_notes_todos_and_costs(cfg: Config, tmp_path: Path) -
     assert started["extraction"] == "claude" and started["backend"] == cfg.transcription.backend
 
     cost = h.events("assistant.stopped")[0].data["cost"]["session"]
-    prices = [cfg.pricing.llm_per_mtok[m] for m in (cfg.brain.model, cfg.brain.summary_model, cfg.brain.summary_model)]  # live, notes, plans
+    prices = [cfg.pricing.llm_per_mtok[m] for m in (cfg.brain.model, *[cfg.brain.summary_model] * 3)]  # live, notes, review, plans
     assert cost["llm_usd"] == pytest.approx(sum(1000 * p.input + 100 * p.output for p in prices) / 1e6)  # ScriptedLLM usage
     assert set(cost["tokens"]) == {cfg.brain.model, cfg.brain.summary_model}
     assert cost["stt_minutes"] == pytest.approx(sum(u.duration for u in h.transcribers["mic"].calls) / 60)
@@ -491,6 +499,7 @@ async def test_a_few_stray_lines_are_a_short_clip_not_a_meeting(cfg: Config) -> 
         _wire(WireExtraction, new_items=[command]),  # the clip's final extraction
         _wire(WireExtraction),  # the real meeting's
         _wire(WireSummary, title="Offsite planning", notes_markdown="## Summary\n\n- The offsite is in May."),
+        _wire(WireReview),
     ])  # fmt: skip
     engine = FakeEngine()
     h = Harness(cfg, [IdleSource("mic")], llm=llm, agent_engine=engine)
@@ -510,7 +519,7 @@ async def test_a_few_stray_lines_are_a_short_clip_not_a_meeting(cfg: Config) -> 
         await asyncio.wait_for(run, 30)
     finally:
         run.cancel()
-    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireExtraction, WireSummary]  # no summary for the clip
+    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireExtraction, WireSummary, WireReview]  # none for the clip
     assert clip.meeting.short_clip and not meeting.meeting.short_clip
     saved, _ = load_meeting(clip.store.dir)
     assert saved.short_clip and [s.text for s in saved.segments] == ["Hey Claude, draft the launch email for Acme."]
@@ -524,7 +533,7 @@ async def test_a_few_stray_lines_are_a_short_clip_not_a_meeting(cfg: Config) -> 
 
 async def test_a_meeting_you_start_is_never_a_short_clip(cfg: Config) -> None:
     cfg.brain.provider = "anthropic"
-    llm = ScriptedLLM([_wire(WireExtraction), _wire(WireSummary, title="Quick check")])
+    llm = ScriptedLLM([_wire(WireExtraction), _wire(WireSummary, title="Quick check"), _wire(WireReview)])
     h = Harness(cfg, [IdleSource("mic")], llm=llm, always_on=False)  # opened up front, as `voicestream run` does
     run = asyncio.ensure_future(h.a.run())
     try:
@@ -534,7 +543,7 @@ async def test_a_meeting_you_start_is_never_a_short_clip(cfg: Config) -> None:
         await asyncio.wait_for(run, 30)
     finally:
         run.cancel()
-    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireSummary]
+    assert [c["schema"] for c in llm.calls] == [WireExtraction, WireSummary, WireReview]
     assert not h.a.finished_meetings[0].meeting.short_clip
 
 

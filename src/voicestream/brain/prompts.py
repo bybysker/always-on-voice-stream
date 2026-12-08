@@ -90,7 +90,8 @@ full transcript (speech recognition — expect errors; `Me` is the user, `Others
 `Speaker 1`, `Speaker 2`… when their voices were told apart, one label per voice —, <screen> lines describe \
 the shared screen) and the items captured live during the meeting.
 
-Produce:
+Produce the parts below that the request names (the others come in \
+another request):
 1. title — short and descriptive.
 2. tldr — 2–3 sentences: what the meeting was about and what was decided.
 3. template — the id of the notes template the notes follow. The context gives either one template \

@@ -345,12 +345,13 @@ The next time someone speaks, a new meeting starts. Pass `--once` for a single m
    - Saying "**Hey Claude, …**" into your own mic makes it react within seconds.
    - The transcript is sent as append-only blocks with prompt caching, so each call re-reads the
      earlier meeting at about a tenth of the price.
-7. **Wrap-up.** When the meeting ends, Claude Sonnet 5.5 reads the whole transcript once. It
-   merges duplicates, fixes owners and deadlines, catches anything missed, and writes the notes in
-   the [template](#notes-templates-and-ai-fields) that fits the meeting, with your AI fields
-   answered at the top. It also **classifies the meeting**: with a client, a prospect, a partner,
-   your own team, or something else, and for a client or prospect the company, the people and where
-   the deal stands. Items and notes are then pushed to your sinks.
+7. **Wrap-up.** When the meeting ends, Claude Sonnet 5.5 reads the whole transcript in two requests
+   side by side. One reviews the items: it merges duplicates, fixes owners and deadlines and catches
+   anything missed. The other writes the notes in the [template](#notes-templates-and-ai-fields) that
+   fits the meeting, with your AI fields answered at the top, and **classifies the meeting**: with a
+   client, a prospect, a partner, your own team, or something else, and for a client or prospect the
+   company, the people and where the deal stands. If one request fails, the other still counts. Items
+   and notes are then pushed to your sinks.
 
 Each meeting gets a folder in `~/.voicestream/sessions/2026-10-14_153000-weekly-sync/` with these
 files:
@@ -733,7 +734,7 @@ usually before the meeting ends. See the next section.
 ## Your to-dos with AI
 
 When a meeting ends, each of **your** to-dos (not the other participants') says what an AI can do of
-it. Claude writes these plans in a second request, once the notes are written, so they never put the notes
+it. Claude writes these plans in one more request, once the notes are written, so they never put the notes
 or the follow-up email at risk: if that request fails, the to-dos just have no plan (the log says why).
 
 | Group | Means | What you get |
@@ -749,7 +750,7 @@ meeting didn't give something. Nothing runs and nothing is paid for until you us
 on a to-do the live pass already delegated, see below). A to-do sent to your tools carries its plan in
 its description, so the prompt is in your Twenty, HubSpot or Reminders task too.
 
-It adds 250 to 400 output tokens per to-do, and the second request reads the transcript again (from
+It adds 250 to 400 output tokens per to-do, and that request reads the transcript again (from
 Claude's prompt cache when it is still there): a few cents for an hour-long meeting with five to-dos.
 `brain.todo_prompts = false` turns it off.
 
@@ -821,7 +822,7 @@ A sales call and a one-on-one don't need the same notes. At the wrap-up, Claude 
                                                                                                  ## Pain points …
 ```
 
-- `auto` (the default) costs nothing extra: the choice is made in the same wrap-up call.
+- `auto` (the default) costs nothing extra: the choice is made in the request that writes the notes.
 - **Fields for every meeting** (`brain.fields`, Settings → Claude → Meeting notes) are asked of every
   meeting, on top of the template's: one per line, a name and, after a colon, what to look for
   (`"Budget: what budget, and in which currency, did they mention?"`). Claude answers in a few
@@ -843,7 +844,7 @@ A sales call and a one-on-one don't need the same notes. At the wrap-up, Claude 
 ## A summary to send, and the transcript
 
 Your notes are for you: an "Objections" section or a "Budget" field isn't something to send a client.
-So at the wrap-up, in the same Claude call (no extra request), Claude also writes a **summary for the
+So at the wrap-up, in the request that writes the notes (no extra request), Claude also writes a **summary for the
 people you met**: an overview, what was discussed and the next steps agreed, written for them and
 without your own assessments. The meeting's to-dos, decisions and open questions complete it.
 
@@ -1012,7 +1013,7 @@ of meetings, with about 60% speech:
 |---|---|---|
 | Speech-to-text | on your Mac (`whisper-cpp`), or `gpt-transcribe` | free, or ≈ $1.40 |
 | Live extraction | `claude-haiku-5-5`, cached, every ~90 s while people talk | ≈ $0.10–0.50 |
-| Wrap-up and notes | `claude-sonnet-5-5`, once per meeting | ≈ $0.05–0.15 per meeting |
+| Wrap-up and notes | `claude-sonnet-5-5`, two requests side by side per meeting | ≈ $0.06–0.20 per meeting |
 | Screen descriptions (optional) | `claude-haiku-5-5` | ≈ $0.05 |
 | Agents (optional) | `claude-opus-5-5` | ≈ $0.02–0.30 per task, capped |
 | Ask (optional) | `claude-haiku-5-5` + `claude-sonnet-5-5` | ≈ $0.02–0.06 per question |

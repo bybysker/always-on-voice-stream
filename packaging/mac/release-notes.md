@@ -1,4 +1,4 @@
-<!-- release notes for 0.7.0 -->
+<!-- release notes for 0.7.1 -->
 <!-- The top of every GitHub release page (mac-app.yml adds the list of changes below it). The line above
      names the version they are for: the release workflow refuses another (packaging/release.py), so update
      both before you release. "New in this version" is what the app's update banner shows (1500 characters). -->
@@ -13,15 +13,13 @@ or 11. You need a Claude API key
 
 ### New in this version
 
-- **One person stays one voice.** Someone alone on a call no longer turns into Speaker 2 and
-  Speaker 3: a new voice needs two clear lines to appear, and the whole meeting is heard again when
-  it ends. On real recordings, one person speaking now always ends as one voice.
-- **Pick your client from Twenty.** In a meeting's Kind line, typing the company lists your Twenty
-  companies: pick one and the meeting is linked to that record, so no name can be missed.
-- **Say the client during the meeting.** Live has the same Kind line: client or prospect, and which
-  one, while it is on. The notes and Twenty follow.
-- **See why a meeting isn't in Twenty.** When Twenty files nothing (the company isn't there, or two
-  have that name), the meeting's page says so.
+- **Your notes are written again.** Claude began to refuse the end-of-meeting request ("The
+  compiled grammar is too large"), so meetings got basic notes, with no follow-up email and no
+  client classification. The request now comes in two smaller parts, the notes and the review of the
+  to-dos, and if Claude refuses one all the same, it is asked again in another form. Use **Rewrite
+  notes** on a meeting's page to write the notes of the meetings it missed.
+- **One problem, one plain warning.** A Claude error showed two banners full of code. It now shows
+  one, in plain words, with the request id that Anthropic's support asks for.
 
 ### Install
 
